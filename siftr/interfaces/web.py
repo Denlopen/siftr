@@ -15,6 +15,7 @@ of cli.py's _build_classifier for exactly that reason.
 
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
@@ -37,7 +38,17 @@ from pydantic import BaseModel
 _CLIENT_HEADER = "x-siftr-client"
 _STATE_CHANGING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
-from siftr.config import Config, ConfigError, load_config
+from siftr.config import (
+    Config,
+    ConfigError,
+    add_category,
+    add_rule,
+    edit_category,
+    edit_rule,
+    load_config,
+    remove_category,
+    remove_rule,
+)
 from siftr.core import executor, planner, scanner
 from siftr.core.classifier import (
     Classifier,
@@ -52,14 +63,19 @@ from siftr.core.classifier import (
     wants_vision_classification,
 )
 from siftr.core.undo import UndoFailed, undo_batch, undo_last
-from siftr.models import Plan, Proposal
+from siftr.models import Correction, DismissedFile, FileRecord, Plan, Proposal
 from siftr.storage.cache import CachingClassifier, ClassificationCache
+from siftr.storage.corrections import CorrectionLog
+from siftr.storage.dismissed import DismissalLog
 from siftr.storage.extraction_cache import ExtractionCache, cached_enrich
+from siftr.storage.extraction_cache import make_key as content_identity_key
 from siftr.storage.journal import Journal
 
 _DEFAULT_JOURNAL_PATH = Path("~/.config/siftr/journal.jsonl").expanduser()
 _DEFAULT_CACHE_PATH = Path("~/.config/siftr/classify_cache.jsonl").expanduser()
 _DEFAULT_EXTRACTION_CACHE_PATH = Path("~/.config/siftr/extraction_cache.jsonl").expanduser()
+_DEFAULT_CORRECTIONS_PATH = Path("~/.config/siftr/corrections.jsonl").expanduser()
+_DEFAULT_DISMISSALS_PATH = Path("~/.config/siftr/dismissed.jsonl").expanduser()
 
 _STATIC_DIR = Path(__file__).resolve().parent / "web_static"
 
@@ -103,6 +119,42 @@ def _build_classifier(config: Config, cache_path: Path = _DEFAULT_CACHE_PATH) ->
     return _build_fast_classifier(config, cache_path)
 
 
+def _log_dismissal(proposal: Proposal, dismissal_log: DismissalLog) -> None:
+    # Mirrors interfaces/cli.py's _log_dismissal exactly - see the module
+    # docstring for why this is a small intentional duplicate.
+    try:
+        stat = proposal.source.stat()
+    except OSError:
+        return  # gone already somehow - nothing to remember
+    record = FileRecord(
+        path=proposal.source, size_bytes=stat.st_size,
+        modified_at=datetime.fromtimestamp(stat.st_mtime), extension=proposal.source.suffix.lower(),
+    )
+    dismissal_log.append(DismissedFile(
+        key=content_identity_key(record), source_name=proposal.source.name,
+        category=proposal.category, timestamp=datetime.now(),
+    ))
+
+
+def _maybe_log_correction(
+    proposal: Proposal, watch_dir: Path, taxonomy: dict[str, str], correction_log: CorrectionLog
+) -> None:
+    # Mirrors interfaces/cli.py's _maybe_log_correction exactly.
+    if proposal.edited_destination is None:
+        return
+    try:
+        relative = proposal.edited_destination.relative_to(watch_dir)
+    except ValueError:
+        return  # edited to somewhere outside watch_dir entirely
+    corrected_category = relative.parent.as_posix()
+    if corrected_category == proposal.category or corrected_category not in taxonomy:
+        return
+    correction_log.append(Correction(
+        original_category=proposal.category, corrected_category=corrected_category,
+        content_snippet=proposal.content_snippet, timestamp=datetime.now(),
+    ))
+
+
 class _State:
     """Everything held in memory between requests. One instance per running
     server (see create_app) - never a module-level singleton, so tests (and
@@ -117,19 +169,25 @@ class _State:
     def __init__(self) -> None:
         self.plans: list[Plan] = []
         self.proposals: dict[int, Proposal] = {}
+        self.proposal_watch_dir: dict[int, Path] = {}
+        self.taxonomy: dict[str, str] = {}
         self._next_id = 0
 
-    def load(self, plans: list[Plan]) -> None:
+    def load(self, plans: list[Plan], watch_dirs: list[Path], taxonomy: dict[str, str]) -> None:
         self.plans = plans
         self.proposals = {}
-        for plan in plans:
+        self.proposal_watch_dir = {}
+        self.taxonomy = taxonomy
+        for plan, watch_dir in zip(plans, watch_dirs):
             for proposal in plan.proposals:
                 self.proposals[self._next_id] = proposal
+                self.proposal_watch_dir[self._next_id] = watch_dir
                 self._next_id += 1
 
     def clear(self) -> None:
         self.plans = []
         self.proposals = {}
+        self.proposal_watch_dir = {}
 
 
 class ProposalAction(BaseModel):
@@ -139,10 +197,30 @@ class ProposalAction(BaseModel):
 
 class RunRequest(BaseModel):
     force: bool = False  # discard an existing unexecuted plan and rescan anyway
+    show_all: bool = False  # also include suggestions below the confidence threshold
+    include_rejected: bool = False  # also re-propose files previously rejected with reject
 
 
 class UndoRequest(BaseModel):
     batch_id: str | None = None
+
+
+class TaxonomyEntry(BaseModel):
+    category: str
+    hint: str
+
+
+class HintUpdate(BaseModel):
+    hint: str
+
+
+class RuleEntry(BaseModel):
+    pattern: str
+    category: str
+
+
+class RuleCategoryUpdate(BaseModel):
+    category: str
 
 
 def create_app(
@@ -150,6 +228,8 @@ def create_app(
     journal_path: Path = _DEFAULT_JOURNAL_PATH,
     cache_path: Path = _DEFAULT_CACHE_PATH,
     extraction_cache_path: Path = _DEFAULT_EXTRACTION_CACHE_PATH,
+    corrections_path: Path = _DEFAULT_CORRECTIONS_PATH,
+    dismissals_path: Path = _DEFAULT_DISMISSALS_PATH,
 ) -> FastAPI:
     """Build a fresh FastAPI app with its own isolated in-memory state.
     Paths default to the real on-disk locations siftr always uses; tests
@@ -157,6 +237,8 @@ def create_app(
     CLI tests redirect cli.py's _DEFAULT_* constants."""
     app = FastAPI(title="siftr")
     state = _State()
+    correction_log = CorrectionLog(corrections_path)
+    dismissal_log = DismissalLog(dismissals_path)
 
     @app.middleware("http")
     async def _require_client_header(request: Request, call_next):
@@ -192,8 +274,13 @@ def create_app(
             raise HTTPException(status_code=503, detail=str(e)) from e
 
         extraction_cache = ExtractionCache(extraction_cache_path)
+        dismissed_keys = set() if body.include_rejected else dismissal_log.dismissed_keys()
+        build_threshold = 0.0 if body.show_all else config.confidence_threshold
+
         plans: list[Plan] = []
+        used_watch_dirs: list[Path] = []
         directory_errors: list[str] = []
+        skipped_rejected = 0
         for watch_dir in config.watch_dirs:
             try:
                 scanned = scanner.scan(watch_dir, config.ignore_patterns)
@@ -204,17 +291,29 @@ def create_app(
                 directory_errors.append(str(e))
                 continue
             records = [cached_enrich(record, extraction_cache) for record in scanned]
+
+            if dismissed_keys:
+                kept = []
+                for record in records:
+                    if content_identity_key(record) in dismissed_keys:
+                        skipped_rejected += 1
+                    else:
+                        kept.append(record)
+                records = kept
+
             plan = planner.build_plan(
-                records, watch_dir, classifier, config.taxonomy, config.confidence_threshold,
+                records, watch_dir, classifier, config.taxonomy, build_threshold,
                 max_workers=config.classifier_max_concurrency,
             )
             plans.append(plan)
+            used_watch_dirs.append(watch_dir)
 
-        state.load(plans)
+        state.load(plans, used_watch_dirs, config.taxonomy)
         return {
             "proposals": [_proposal_json(i, p) for i, p in state.proposals.items()],
             "failures": [{"name": name, "reason": reason} for plan in plans for name, reason in plan.failures],
             "directory_errors": directory_errors,
+            "skipped_rejected": skipped_rejected,
         }
 
     @app.get("/api/proposals")
@@ -243,11 +342,15 @@ def create_app(
             proposal.approved = True
         elif body.action == "reject":
             proposal.approved = False
+            _log_dismissal(proposal, dismissal_log)
         elif body.action == "edit":
             if not body.destination:
                 raise HTTPException(status_code=400, detail="destination is required for an edit")
             proposal.edited_destination = Path(body.destination)
             proposal.approved = True
+            watch_dir = state.proposal_watch_dir.get(proposal_id)
+            if watch_dir is not None:
+                _maybe_log_correction(proposal, watch_dir, state.taxonomy, correction_log)
         else:
             raise HTTPException(status_code=400, detail=f"unknown action {body.action!r}")
 
@@ -283,6 +386,83 @@ def create_app(
         except UndoFailed as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
         return {"status": "undone"}
+
+    @app.get("/api/corrections")
+    def list_corrections():
+        return [
+            {"original": original, "corrected": corrected, "count": count, "snippet": snippet}
+            for (original, corrected), count, snippet in correction_log.summarize()
+        ]
+
+    # --- taxonomy/rules management - thin wrappers around config.py's own
+    # already-validated, atomically-written, auto-backed-up CRUD functions.
+    # Passing the same config_path this server was started with (not
+    # re-resolving independently) matters: it's what guarantees an edit here
+    # lands in the exact file /api/run actually reads, not some other one.
+
+    @app.get("/api/taxonomy")
+    def list_taxonomy():
+        try:
+            config = load_config(config_path)
+        except ConfigError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        return [{"category": category, "hint": hint} for category, hint in config.taxonomy.items()]
+
+    @app.post("/api/taxonomy")
+    def create_taxonomy_category(body: TaxonomyEntry):
+        try:
+            add_category(body.category, body.hint, config_path)
+        except ConfigError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        return {"status": "added"}
+
+    @app.put("/api/taxonomy/{category:path}")
+    def update_taxonomy_category(category: str, body: HintUpdate):
+        try:
+            edit_category(category, body.hint, config_path)
+        except ConfigError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        return {"status": "updated"}
+
+    @app.delete("/api/taxonomy/{category:path}")
+    def delete_taxonomy_category(category: str):
+        try:
+            remove_category(category, config_path)
+        except ConfigError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        return {"status": "removed"}
+
+    @app.get("/api/rules")
+    def list_rules():
+        try:
+            config = load_config(config_path)
+        except ConfigError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        return [{"pattern": pattern, "category": category} for pattern, category in config.custom_rules]
+
+    @app.post("/api/rules")
+    def create_rule(body: RuleEntry):
+        try:
+            add_rule(body.pattern, body.category, config_path)
+        except ConfigError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        return {"status": "added"}
+
+    @app.put("/api/rules/{pattern:path}")
+    def update_rule(pattern: str, body: RuleCategoryUpdate):
+        try:
+            edit_rule(pattern, body.category, config_path)
+        except ConfigError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        return {"status": "updated"}
+
+    @app.delete("/api/rules/{pattern:path}")
+    def delete_rule(pattern: str):
+        try:
+            remove_rule(pattern, config_path)
+        except ConfigError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        return {"status": "removed"}
 
     @app.get("/api/batches")
     def list_batches():

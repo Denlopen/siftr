@@ -13,13 +13,53 @@
       <button id="run-btn">Scan &amp; classify</button>
       <button id="execute-btn" disabled>Execute approved</button>
       <button id="undo-btn" class="secondary">Undo last run</button>
+      <button id="history-btn" class="secondary">History</button>
+      <button id="corrections-btn" class="secondary">Corrections</button>
+      <button id="taxonomy-btn" class="secondary">Taxonomy</button>
+      <button id="rules-btn" class="secondary">Rules</button>
     </div>
   </header>
 
   <main>
     <p class="shortcuts-hint">Keyboard: <kbd>Y</kbd> approve &middot; <kbd>N</kbd> reject &middot; <kbd>E</kbd> edit &middot; <kbd>O</kbd> open file &middot; <kbd>&uarr;</kbd>/<kbd>&darr;</kbd> navigate</p>
+    <p class="run-options">
+      <label><input type="checkbox" id="show-all-check" /> Show all (below confidence threshold)</label>
+      <label><input type="checkbox" id="include-rejected-check" /> Include previously rejected</label>
+    </p>
     <div id="status" class="status"></div>
     <div id="failures" class="failures"></div>
+
+    <div id="history-panel" class="history-panel" hidden>
+      <h2>Batch history</h2>
+      <ul id="history-list" class="history-list"></ul>
+    </div>
+
+    <div id="corrections-panel" class="history-panel" hidden>
+      <h2>Correction patterns</h2>
+      <p class="panel-hint">Categories you've edited away from during review - purely informational, never fed back into classification.</p>
+      <ul id="corrections-list" class="history-list"></ul>
+    </div>
+
+    <div id="taxonomy-panel" class="history-panel" hidden>
+      <h2>Taxonomy</h2>
+      <ul id="taxonomy-list" class="edit-list"></ul>
+      <div class="add-row">
+        <input type="text" id="taxonomy-new-category" placeholder="Category, e.g. Documents/Contracts" />
+        <textarea id="taxonomy-new-hint" placeholder="Hint describing what belongs here" rows="2"></textarea>
+        <button id="taxonomy-add-btn" class="small">Add category</button>
+      </div>
+    </div>
+
+    <div id="rules-panel" class="history-panel" hidden>
+      <h2>Custom filename rules</h2>
+      <p class="panel-hint">Checked before the LLM - a match costs no model call at all.</p>
+      <ul id="rules-list" class="edit-list"></ul>
+      <div class="add-row">
+        <input type="text" id="rules-new-pattern" placeholder="Pattern, e.g. *.ics" />
+        <input type="text" id="rules-new-category" placeholder="Category, e.g. Calendar" />
+        <button id="rules-add-btn" class="small">Add rule</button>
+      </div>
+    </div>
 
     <div id="queue">
       <div id="progress" class="progress"></div>
@@ -27,6 +67,7 @@
       <div id="nav-buttons" class="nav-buttons">
         <button id="prev-btn" class="small secondary">&larr; Prev</button>
         <button id="next-btn" class="small secondary">Next &rarr;</button>
+        <button id="approve-all-btn" class="small">Approve all remaining</button>
       </div>
     </div>
 

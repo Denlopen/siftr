@@ -10,6 +10,27 @@ const nextBtn = document.getElementById("next-btn");
 const runBtn = document.getElementById("run-btn");
 const executeBtn = document.getElementById("execute-btn");
 const undoBtn = document.getElementById("undo-btn");
+const historyBtn = document.getElementById("history-btn");
+const historyPanelEl = document.getElementById("history-panel");
+const historyListEl = document.getElementById("history-list");
+const correctionsBtn = document.getElementById("corrections-btn");
+const correctionsPanelEl = document.getElementById("corrections-panel");
+const correctionsListEl = document.getElementById("corrections-list");
+const showAllCheck = document.getElementById("show-all-check");
+const includeRejectedCheck = document.getElementById("include-rejected-check");
+const approveAllBtn = document.getElementById("approve-all-btn");
+const taxonomyBtn = document.getElementById("taxonomy-btn");
+const taxonomyPanelEl = document.getElementById("taxonomy-panel");
+const taxonomyListEl = document.getElementById("taxonomy-list");
+const taxonomyNewCategoryEl = document.getElementById("taxonomy-new-category");
+const taxonomyNewHintEl = document.getElementById("taxonomy-new-hint");
+const taxonomyAddBtn = document.getElementById("taxonomy-add-btn");
+const rulesBtn = document.getElementById("rules-btn");
+const rulesPanelEl = document.getElementById("rules-panel");
+const rulesListEl = document.getElementById("rules-list");
+const rulesNewPatternEl = document.getElementById("rules-new-pattern");
+const rulesNewCategoryEl = document.getElementById("rules-new-category");
+const rulesAddBtn = document.getElementById("rules-add-btn");
 
 let proposals = [];
 let focusedId = null; // id of the proposal shown in the detail card / keyboard shortcuts act on
@@ -300,7 +321,11 @@ document.addEventListener("keydown", (ev) => {
 });
 
 async function runScan(force) {
-  return api("POST", "/api/run", { force: !!force });
+  return api("POST", "/api/run", {
+    force: !!force,
+    show_all: showAllCheck.checked,
+    include_rejected: includeRejectedCheck.checked,
+  });
 }
 
 runBtn.onclick = async () => {
@@ -324,7 +349,10 @@ runBtn.onclick = async () => {
     focusedId = firstUndecidedId();
     renderFailures(data.failures, data.directory_errors);
     render();
-    setStatus(proposals.length ? "" : "nothing to organize.");
+    const skippedNote = data.skipped_rejected
+      ? ` (${data.skipped_rejected} previously-rejected file(s) skipped)`
+      : "";
+    setStatus((proposals.length ? "" : "nothing to organize.") + skippedNote);
   } catch (err) {
     setStatus(err.message);
   } finally {
@@ -354,9 +382,335 @@ undoBtn.onclick = async () => {
   try {
     await api("POST", "/api/undo", {});
     setStatus("undone.");
+    if (!historyPanelEl.hidden) await loadHistory(); // keep an open panel's statuses in sync
   } catch (err) {
     setStatus(err.message);
   }
 };
+
+historyBtn.onclick = async () => {
+  if (!historyPanelEl.hidden) {
+    historyPanelEl.hidden = true;
+    return;
+  }
+  historyPanelEl.hidden = false;
+  await loadHistory();
+};
+
+correctionsBtn.onclick = async () => {
+  if (!correctionsPanelEl.hidden) {
+    correctionsPanelEl.hidden = true;
+    return;
+  }
+  correctionsPanelEl.hidden = false;
+  try {
+    const corrections = await api("GET", "/api/corrections");
+    renderCorrections(corrections);
+  } catch (err) {
+    setStatus(err.message);
+  }
+};
+
+function renderCorrections(corrections) {
+  correctionsListEl.innerHTML = "";
+  if (!corrections.length) {
+    const li = document.createElement("li");
+    li.className = "history-empty";
+    li.textContent = "no corrections recorded yet.";
+    correctionsListEl.appendChild(li);
+    return;
+  }
+  for (const c of corrections) {
+    const li = document.createElement("li");
+    li.className = "history-row";
+    const info = document.createElement("div");
+    info.className = "history-info";
+    let text = `${c.original} -> ${c.corrected}: ${c.count} time(s)`;
+    if (c.snippet) {
+      const flat = c.snippet.replace(/\s+/g, " ").trim();
+      text += `  -  "${flat.length > 80 ? flat.slice(0, 80) + "..." : flat}"`;
+    }
+    info.textContent = text;
+    li.appendChild(info);
+    correctionsListEl.appendChild(li);
+  }
+}
+
+approveAllBtn.onclick = async () => {
+  const remaining = proposals.filter((p) => p.approved === null).map((p) => p.id);
+  if (!remaining.length) return;
+  if (!confirm(`Approve all ${remaining.length} remaining proposal(s)?`)) return;
+  setStatus(`approving ${remaining.length} proposal(s)...`);
+  for (const id of remaining) {
+    try {
+      const updated = await api("POST", `/api/proposals/${id}`, { action: "approve" });
+      const idx = proposals.findIndex((p) => p.id === id);
+      if (idx !== -1) proposals[idx] = updated;
+    } catch (err) {
+      setStatus(err.message);
+      render();
+      return;
+    }
+  }
+  focusedId = firstUndecidedId();
+  setStatus(`approved ${remaining.length} proposal(s).`);
+  render();
+};
+
+// --- Taxonomy management ----------------------------------------------------
+
+taxonomyBtn.onclick = async () => {
+  if (!taxonomyPanelEl.hidden) {
+    taxonomyPanelEl.hidden = true;
+    return;
+  }
+  taxonomyPanelEl.hidden = false;
+  await loadTaxonomy();
+};
+
+async function loadTaxonomy() {
+  try {
+    renderTaxonomy(await api("GET", "/api/taxonomy"));
+  } catch (err) {
+    setStatus(err.message);
+  }
+}
+
+function renderTaxonomy(taxonomy) {
+  taxonomyListEl.innerHTML = "";
+  for (const entry of taxonomy) {
+    taxonomyListEl.appendChild(renderTaxonomyRow(entry));
+  }
+}
+
+function renderTaxonomyRow(entry) {
+  // Category names are used directly (unencoded) in the URL path, matching
+  // config.py's own tests - the backend's {category:path} route param is
+  // specifically built to consume the literal "/" a category name contains.
+  const li = document.createElement("li");
+  li.className = "edit-row-item";
+
+  const name = document.createElement("div");
+  name.className = "edit-row-name";
+  name.textContent = entry.category;
+
+  const hint = document.createElement("textarea");
+  hint.className = "edit-row-hint";
+  hint.rows = 2;
+  hint.value = entry.hint;
+
+  const saveBtn = document.createElement("button");
+  saveBtn.className = "small";
+  saveBtn.textContent = "Save";
+  saveBtn.onclick = async () => {
+    try {
+      await api("PUT", `/api/taxonomy/${entry.category}`, { hint: hint.value });
+      setStatus(`updated ${entry.category}.`);
+    } catch (err) {
+      setStatus(err.message);
+    }
+  };
+
+  const deleteBtn = document.createElement("button");
+  deleteBtn.className = "small secondary";
+  deleteBtn.textContent = "Delete";
+  deleteBtn.onclick = async () => {
+    if (!confirm(`Remove category "${entry.category}"? This never moves any already-organized files.`)) return;
+    try {
+      await api("DELETE", `/api/taxonomy/${entry.category}`);
+      await loadTaxonomy();
+    } catch (err) {
+      setStatus(err.message);
+    }
+  };
+
+  const actions = document.createElement("div");
+  actions.className = "edit-row-actions";
+  actions.appendChild(saveBtn);
+  actions.appendChild(deleteBtn);
+
+  li.appendChild(name);
+  li.appendChild(hint);
+  li.appendChild(actions);
+  return li;
+}
+
+taxonomyAddBtn.onclick = async () => {
+  const category = taxonomyNewCategoryEl.value.trim();
+  const hint = taxonomyNewHintEl.value.trim();
+  if (!category || !hint) {
+    setStatus("category and hint are both required.");
+    return;
+  }
+  try {
+    await api("POST", "/api/taxonomy", { category, hint });
+    taxonomyNewCategoryEl.value = "";
+    taxonomyNewHintEl.value = "";
+    await loadTaxonomy();
+    setStatus(`added ${category}.`);
+  } catch (err) {
+    setStatus(err.message);
+  }
+};
+
+// --- Custom rules management -------------------------------------------------
+
+rulesBtn.onclick = async () => {
+  if (!rulesPanelEl.hidden) {
+    rulesPanelEl.hidden = true;
+    return;
+  }
+  rulesPanelEl.hidden = false;
+  await loadRules();
+};
+
+async function loadRules() {
+  try {
+    renderRules(await api("GET", "/api/rules"));
+  } catch (err) {
+    setStatus(err.message);
+  }
+}
+
+function renderRules(rules) {
+  rulesListEl.innerHTML = "";
+  if (!rules.length) {
+    const li = document.createElement("li");
+    li.className = "history-empty";
+    li.textContent = "no custom rules configured.";
+    rulesListEl.appendChild(li);
+    return;
+  }
+  for (const rule of rules) {
+    rulesListEl.appendChild(renderRuleRow(rule));
+  }
+}
+
+function renderRuleRow(rule) {
+  const li = document.createElement("li");
+  li.className = "edit-row-item";
+
+  const name = document.createElement("div");
+  name.className = "edit-row-name";
+  name.textContent = rule.pattern;
+
+  const category = document.createElement("input");
+  category.type = "text";
+  category.className = "edit-row-input";
+  category.value = rule.category;
+
+  const saveBtn = document.createElement("button");
+  saveBtn.className = "small";
+  saveBtn.textContent = "Save";
+  saveBtn.onclick = async () => {
+    try {
+      await api("PUT", `/api/rules/${rule.pattern}`, { category: category.value });
+      setStatus(`updated ${rule.pattern}.`);
+    } catch (err) {
+      setStatus(err.message);
+    }
+  };
+
+  const deleteBtn = document.createElement("button");
+  deleteBtn.className = "small secondary";
+  deleteBtn.textContent = "Delete";
+  deleteBtn.onclick = async () => {
+    if (!confirm(`Remove rule "${rule.pattern}"?`)) return;
+    try {
+      await api("DELETE", `/api/rules/${rule.pattern}`);
+      await loadRules();
+    } catch (err) {
+      setStatus(err.message);
+    }
+  };
+
+  const actions = document.createElement("div");
+  actions.className = "edit-row-actions";
+  actions.appendChild(saveBtn);
+  actions.appendChild(deleteBtn);
+
+  li.appendChild(name);
+  li.appendChild(category);
+  li.appendChild(actions);
+  return li;
+}
+
+rulesAddBtn.onclick = async () => {
+  const pattern = rulesNewPatternEl.value.trim();
+  const category = rulesNewCategoryEl.value.trim();
+  if (!pattern || !category) {
+    setStatus("pattern and category are both required.");
+    return;
+  }
+  try {
+    await api("POST", "/api/rules", { pattern, category });
+    rulesNewPatternEl.value = "";
+    rulesNewCategoryEl.value = "";
+    await loadRules();
+    setStatus(`added rule ${pattern}.`);
+  } catch (err) {
+    setStatus(err.message);
+  }
+};
+
+async function loadHistory() {
+  try {
+    const batches = await api("GET", "/api/batches");
+    renderHistory(batches);
+  } catch (err) {
+    setStatus(err.message);
+  }
+}
+
+function renderHistory(batches) {
+  historyListEl.innerHTML = "";
+  if (!batches.length) {
+    const li = document.createElement("li");
+    li.className = "history-empty";
+    li.textContent = "no batches recorded yet.";
+    historyListEl.appendChild(li);
+    return;
+  }
+  for (const b of batches) {
+    historyListEl.appendChild(renderHistoryRow(b));
+  }
+}
+
+function renderHistoryRow(b) {
+  const li = document.createElement("li");
+  li.className = "history-row";
+
+  const info = document.createElement("div");
+  info.className = "history-info";
+  const when = new Date(b.timestamp).toLocaleString();
+  const fullyReverted = b.reverted_count === b.file_count;
+  const status = b.reverted_count === 0
+    ? "active"
+    : fullyReverted
+      ? "fully reverted"
+      : `${b.reverted_count}/${b.file_count} reverted`;
+  info.textContent = `${when} - ${b.file_count} file(s) - ${status}`;
+
+  const undoOneBtn = document.createElement("button");
+  undoOneBtn.className = "small secondary";
+  undoOneBtn.textContent = "Undo this batch";
+  undoOneBtn.disabled = fullyReverted;
+  undoOneBtn.onclick = () => undoOneBatch(b.batch_id);
+
+  li.appendChild(info);
+  li.appendChild(undoOneBtn);
+  return li;
+}
+
+async function undoOneBatch(batchId) {
+  setStatus(`undoing batch ${batchId}...`);
+  try {
+    await api("POST", "/api/undo", { batch_id: batchId });
+    setStatus("undone.");
+    await loadHistory(); // refresh so the row's status updates in place
+  } catch (err) {
+    setStatus(err.message);
+  }
+}
 
 render();
