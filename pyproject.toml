@@ -1,0 +1,29 @@
+[project]
+name = "siftr"
+version = "0.1.0"
+description = "Local, human-approved AI file organizer"
+requires-python = ">=3.11"
+dependencies = [
+    "typer>=0.12",      # CLI framework
+    "pyyaml>=6.0",      # config files
+    "ollama>=0.3",      # local LLM client (stage 2)
+    "filetype>=1.2",    # cheap file-type sniffing for the extractor
+    "pypdf>=4.0",       # PDF text extraction for the extractor
+    "exifread>=3.0",    # EXIF metadata extraction for the extractor
+    "pymupdf>=1.24",    # renders scanned/text-less PDF pages to images for the extractor
+    "python-docx>=1.1", # .docx text extraction for the extractor
+    "python-pptx>=1.0", # .pptx text extraction for the extractor
+    "openpyxl>=3.1",    # .xlsx text extraction for the extractor
+    "fastapi>=0.115",   # local web GUI backend
+    "uvicorn>=0.30",    # ASGI server for the web GUI
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+siftr = "siftr.__main__:app"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

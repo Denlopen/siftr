@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>siftr</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header>
+    <h1>siftr</h1>
+    <div class="actions">
+      <button id="run-btn">Scan &amp; classify</button>
+      <button id="execute-btn" disabled>Execute approved</button>
+      <button id="undo-btn" class="secondary">Undo last run</button>
+    </div>
+  </header>
+
+  <main>
+    <p class="shortcuts-hint">Keyboard: <kbd>Y</kbd> approve &middot; <kbd>N</kbd> reject &middot; <kbd>E</kbd> edit &middot; <kbd>O</kbd> open file &middot; <kbd>&uarr;</kbd>/<kbd>&darr;</kbd> navigate</p>
+    <div id="status" class="status"></div>
+    <div id="failures" class="failures"></div>
+
+    <div id="queue">
+      <div id="progress" class="progress"></div>
+      <div id="card-container"></div>
+      <div id="nav-buttons" class="nav-buttons">
+        <button id="prev-btn" class="small secondary">&larr; Prev</button>
+        <button id="next-btn" class="small secondary">Next &rarr;</button>
+      </div>
+    </div>
+
+    <ul id="decided-list" class="decided-list"></ul>
+
+    <p id="empty-state" class="empty-state">
+      Click "Scan &amp; classify" to build a plan from your configured watch
+      directories. Nothing on disk changes until you approve proposals here
+      and click "Execute approved".
+    </p>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

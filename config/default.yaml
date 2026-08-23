@@ -1,0 +1,69 @@
+# siftr configuration
+# Copy to ~/.config/siftr/config.yaml and edit, or point --config at a copy.
+
+watch_dirs:
+  - ~/Downloads
+
+# Never propose moves into or out of these (glob patterns). A pattern with no
+# "/" (e.g. "*.tmp", "node_modules/**") matches that name at any depth; a
+# pattern containing a "/" (e.g. "build/tmp/**") is anchored to the watch dir
+# root and must match the full relative path.
+ignore_patterns:
+  - ".*"
+  - "node_modules/**"
+  - "*.tmp"
+
+# Destination taxonomy the classifier chooses from. Each key is a folder
+# (relative to the watch dir) with hints describing what belongs there.
+taxonomy:
+  Documents/Invoices: "receipts, invoices, bills"
+  Documents/Contracts: "agreements, contracts, signed PDFs"
+  Images/Screenshots: "screenshots"
+  Images/Photos: "photos, camera images"
+  Code/Archives: "zipped repos, source archives"
+  Installers: "dmg, exe, pkg, AppImage installers"
+
+# Proposals below this confidence are shown as "low confidence" or hidden
+# behind a --show-all flag rather than offered for quick approval.
+confidence_threshold: 0.6
+
+classifier:
+  backend: rules         # rules | ollama
+  model: llama3.2        # used when backend is ollama
+  timeout_seconds: 30    # how long to wait for an ollama response before giving up
+  max_concurrency: 4     # how many files to classify at once (ollama backend only) -
+    #   each classify() call is I/O-bound waiting on Ollama's response, so
+    #   threads overlap them; there's a real ceiling from one local GPU, so
+    #   this is a modest default, not an attempt to max out throughput.
+  # vision_model: llava:7b  # optional: reads scanned/text-less PDFs (receipts,
+  #   signed paper docs) by rendering the first page as an image, and reads
+  #   actual image files (.jpg/.png) directly by their real pixels instead of
+  #   filename alone. Unset by default - those files just get no extra
+  #   signal / filename-only classification, same as before.
+  #   NOTE: llama3.2-vision and other "mllama"-architecture models currently
+  #   fail to load on Ollama (a known, unresolved upstream regression from
+  #   its v0.30 engine rewrite - github.com/ollama/ollama/issues/16490).
+  #   llava is confirmed working; check that issue before trying others.
+  suggest_filenames_text: false  # optional, off by default: also propose a
+    #   content-derived filename for eligible files whose classification came
+    #   from real extracted text - PDF text, code, etc. (e.g. a hash-named
+    #   download becomes "Acme Invoice 4471.pdf"). Never applied to source
+    #   code/notebooks (.py, .java, .ipynb, etc.) - a rename there risks
+    #   silently breaking something that references the file by name, which
+    #   a plain move never does. Always shown as an explicit "RENAMING to:"
+    #   line during review - it needs your approval just like any move.
+  suggest_filenames_vision: false  # same idea, but for files classified by
+    #   the vision model (scanned/text-less PDFs rendered as an image, and
+    #   image files read by their actual pixels). Kept as a separate flag
+    #   from suggest_filenames_text because reading pixels - especially
+    #   handwriting - is meaningfully less reliable than reading real
+    #   extracted text, and a wrong-but-confident vision rename is easy to
+    #   approve by accident. Enable text renaming without vision renaming
+    #   (or vice versa) if you only trust one of the two.
+  flag_handwriting: false  # optional, off by default, vision-only: when the
+    #   vision model sees actual handwriting (not printed/typed text), skip
+    #   trusting its category or filename guess entirely and route the file
+    #   to a fixed "Needs Review/Handwriting" folder instead, for you to
+    #   sort by hand. Independent of suggest_filenames_vision - handwriting
+    #   is specifically where a confident-but-wrong read is most likely, so
+    #   this sidesteps the guess rather than just disabling the rename.
