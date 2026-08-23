@@ -36,6 +36,7 @@ cp config/default.yaml ~/.config/siftr/config.yaml
 # edit ~/.config/siftr/config.yaml: set watch_dirs and your taxonomy
 
 siftr run                 # scan, review proposals, execute what you approve
+# or: siftr web            # same thing, in a browser instead of the terminal
 ```
 
 For AI-backed classification, install [Ollama](https://ollama.com), pull a
@@ -263,6 +264,13 @@ siftr rules add    <pattern> <category>
 siftr rules edit   <pattern> <new-category>
 siftr rules remove <pattern>
     Manage custom_rules - filename-glob overrides checked before the LLM.
+
+siftr web [--config PATH] [--host HOST] [--port PORT] [--no-browser]
+    Start a local web GUI on the same core pipeline - a browser-based
+    review flow (one detailed proposal at a time, keyboard shortcuts,
+    open-the-real-file-before-deciding) instead of the terminal loop.
+    Binds to 127.0.0.1 by default; opens your browser automatically unless
+    --no-browser is passed.
 ```
 
 Every mutating `taxonomy`/`rules` command validates the whole resulting
@@ -326,7 +334,11 @@ run rather than getting stuck.
   over careful wording in ways that resist further phrasing changes. For
   anything you'd rather not leave to a model's judgment at all, use a
   `custom_rules` filename pattern instead.
-- **No GUI yet** - CLI only, by design for now.
+- **Web GUI review doesn't log corrections/dismissals yet**: `siftr web`
+  shares the exact same core pipeline as the CLI, but its review flow
+  doesn't yet write to `CorrectionLog`/`DismissalLog` the way the CLI's
+  `[e]dit`/`[n]o` do - so `siftr corrections` and `--include-rejected`
+  currently only reflect CLI-driven review sessions.
 
 ## Development
 
