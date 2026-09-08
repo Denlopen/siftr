@@ -22,11 +22,8 @@ from zipfile import BadZipFile
 import exifread
 import pymupdf
 from docx import Document
-from docx.opc.exceptions import PackageNotFoundError
 from openpyxl import load_workbook
-from openpyxl.utils.exceptions import InvalidFileException
 from pptx import Presentation
-from pptx.exc import PackageNotFoundError as PptxPackageNotFoundError
 from pypdf import PdfReader
 
 from siftr.models import FileRecord
@@ -38,6 +35,8 @@ from siftr.models import FileRecord
 # case, same as a corrupted PDF - so keep it quiet rather than spamming the
 # terminal for every unrelated file in a watch dir.
 logging.getLogger("exifread").setLevel(logging.ERROR)
+
+_log = logging.getLogger(__name__)
 
 # Most identifying content (invoice number, letterhead, contract title)
 # sits near the top of a document - reading further rarely changes a
@@ -93,17 +92,29 @@ _XLSX_SNIPPET_MAX_ROWS = 30
 
 
 def enrich(record: FileRecord) -> FileRecord:
+    """Never raises. Every signal here is optional - a file that yields
+    nothing just gets filename-only classification, which is a normal
+    outcome, not an error.
+
+    That contract needs enforcing rather than assuming: callers run this in
+    a bare list comprehension over a whole scan, so anything escaping one
+    file takes the entire run's work with it. The individual extractors
+    below each catch what they can name, and _safely catches what they
+    can't - these are third-party parsers walking untrusted, frequently
+    half-downloaded file structure, and their real exception surface is
+    "anything".
+    """
     updates: dict = {}
 
     snippet_extractor = _SNIPPET_EXTRACTORS.get(record.extension)
     if snippet_extractor is not None:
-        snippet = snippet_extractor(record.path)
+        snippet = _safely(snippet_extractor, record.path)
         if snippet:
             updates["content_snippet"] = snippet[:SNIPPET_MAX_CHARS]
 
     exif_extractor = _EXIF_EXTRACTORS.get(record.extension)
     if exif_extractor is not None:
-        exif = exif_extractor(record.path)
+        exif = _safely(exif_extractor, record.path)
         if exif:
             updates["exif"] = exif
 
@@ -112,7 +123,7 @@ def enrich(record: FileRecord) -> FileRecord:
         # photographed and saved as PDF). Render the first page as an image
         # instead, so a vision-capable classifier still has something to
         # read - a filename like "IMG_4471.pdf" alone tells it nothing.
-        page_image = _render_first_page(record.path)
+        page_image = _safely(_render_first_page, record.path)
         if page_image:
             updates["page_image"] = page_image
 
@@ -120,6 +131,14 @@ def enrich(record: FileRecord) -> FileRecord:
         return record
 
     return replace(record, **updates)
+
+
+def _safely(extract, path: Path):
+    try:
+        return extract(path)
+    except Exception:
+        _log.warning("could not read %s for extra classification signal - using its filename only", path)
+        return None
 
 
 def _extract_pdf_snippet(path: Path) -> str | None:
@@ -163,7 +182,14 @@ def _extract_pdf_snippet(path: Path) -> str | None:
 def _extract_docx_snippet(path: Path) -> str | None:
     try:
         document = Document(path)
-    except (PackageNotFoundError, BadZipFile, OSError):
+    except Exception:
+        # Deliberately broader than this library's own documented errors.
+        # A file that IS a valid zip but whose XML is malformed - a
+        # half-finished download, or something else renamed .docx -
+        # surfaces as lxml's XMLSyntaxError from inside python-docx's
+        # constructor, which no narrower catch covers (verified: it took
+        # down the whole scan). The body below is already guarded this way
+        # for the same reason; the constructor needed it too.
         # Not a real .docx (corrupted, mid-download, or actually the old
         # binary .doc format wearing a .docx extension - a .docx is really
         # just a zip archive, and a non-zip file raises BadZipFile before
@@ -187,7 +213,14 @@ def _extract_docx_snippet(path: Path) -> str | None:
 def _extract_pptx_snippet(path: Path) -> str | None:
     try:
         presentation = Presentation(path)
-    except (PptxPackageNotFoundError, BadZipFile, OSError):
+    except Exception:
+        # Deliberately broader than this library's own documented errors.
+        # A file that IS a valid zip but whose XML is malformed - a
+        # half-finished download, or something else renamed .pptx -
+        # surfaces as lxml's XMLSyntaxError from inside python-pptx's
+        # constructor, which no narrower catch covers (verified: it took
+        # down the whole scan). The body below is already guarded this way
+        # for the same reason; the constructor needed it too.
         # Not a real .pptx (corrupted, mid-download, or the old binary .ppt
         # format wearing a .pptx extension - same zip-based format as
         # .docx, same fallback: filename-only classification.
@@ -214,7 +247,14 @@ def _extract_pptx_snippet(path: Path) -> str | None:
 def _extract_xlsx_snippet(path: Path) -> str | None:
     try:
         workbook = load_workbook(path, read_only=True, data_only=True)
-    except (InvalidFileException, BadZipFile, OSError):
+    except Exception:
+        # Deliberately broader than this library's own documented errors.
+        # A file that IS a valid zip but whose XML is malformed - a
+        # half-finished download, or something else renamed .xlsx -
+        # surfaces as lxml's XMLSyntaxError from inside openpyxl's
+        # constructor, which no narrower catch covers (verified: it took
+        # down the whole scan). The body below is already guarded this way
+        # for the same reason; the constructor needed it too.
         # Not a real .xlsx (corrupted, mid-download, or the old binary .xls
         # format wearing a .xlsx extension - same zip-based format as
         # .docx/.pptx, same fallback: filename-only classification.
@@ -302,11 +342,16 @@ def _sample_archive_exif(entries: list[str], read_entry, entry_size) -> str | No
                 # candidate rather than refusing the whole archive.
                 continue
             data = read_entry(name)
-        except (KeyError, OSError):
+            if not data:
+                continue
+            tags = exifread.process_file(io.BytesIO(data), details=False)
+        except Exception:
+            # Broad on purpose: a password-protected zip raises RuntimeError
+            # (not OSError) from read(), and a corrupt member can fail
+            # anywhere inside the decompressor or the EXIF parser. This is
+            # an optional bonus signal on a *sample* of entries - skipping
+            # one must never cost the archive's listing, let alone the run.
             continue
-        if not data:
-            continue
-        tags = exifread.process_file(io.BytesIO(data), details=False)
         exif = {
             friendly_name: str(tags[tag_name])
             for tag_name, friendly_name in _EXIF_TAGS_OF_INTEREST.items()
