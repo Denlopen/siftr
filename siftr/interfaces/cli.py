@@ -10,13 +10,11 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-from datetime import datetime
 from pathlib import Path
 
 import typer
 
 from siftr.config import (
-    Config,
     ConfigError,
     add_category,
     add_rule,
@@ -26,28 +24,12 @@ from siftr.config import (
     remove_category,
     remove_rule,
 )
-from siftr.core import executor, planner, scanner
+from siftr.core import scanner
+from siftr.core.classifier import ClassifierUnavailable, HANDWRITING_REVIEW_CATEGORY
 from siftr.core.extractor import enrich
-from siftr.core.classifier import (
-    Classifier,
-    ClassifierUnavailable,
-    CustomRuleClassifier,
-    DeferringClassifier,
-    HANDWRITING_REVIEW_CATEGORY,
-    HybridClassifier,
-    OllamaClassifier,
-    RuleBasedClassifier,
-    wants_content_aware_classification,
-    wants_vision_classification,
-)
-from siftr.core.undo import UndoFailed, undo_batch, undo_last
-from siftr.models import Correction, DismissedFile, FileRecord, Plan, Proposal
-from siftr.storage.cache import CachingClassifier, ClassificationCache
-from siftr.storage.corrections import CorrectionLog
-from siftr.storage.dismissed import DismissalLog
-from siftr.storage.extraction_cache import ExtractionCache, cached_enrich
-from siftr.storage.extraction_cache import make_key as content_identity_key
-from siftr.storage.journal import Journal
+from siftr.core.undo import UndoFailed
+from siftr.models import Plan, Proposal
+from siftr.session import Session, StoragePaths
 
 app = typer.Typer()
 taxonomy_app = typer.Typer(help="Inspect and test taxonomy categories.")
@@ -62,6 +44,18 @@ _DEFAULT_CORRECTIONS_PATH = Path("~/.config/siftr/corrections.jsonl").expanduser
 _DEFAULT_DISMISSALS_PATH = Path("~/.config/siftr/dismissed.jsonl").expanduser()
 
 
+def _storage_paths() -> StoragePaths:
+    # Read at call time, not import time, so the _DEFAULT_* constants above
+    # stay monkeypatchable the way this module's tests already rely on.
+    return StoragePaths(
+        journal=_DEFAULT_JOURNAL_PATH,
+        classification_cache=_DEFAULT_CACHE_PATH,
+        extraction_cache=_DEFAULT_EXTRACTION_CACHE_PATH,
+        corrections=_DEFAULT_CORRECTIONS_PATH,
+        dismissals=_DEFAULT_DISMISSALS_PATH,
+    )
+
+
 class ReviewAborted(Exception):
     """Raised on [q]uit. Decisions made before quitting are still honored -
     run() executes whatever was already approved, then stops early."""
@@ -72,13 +66,23 @@ def review_plan(
     watch_dir: Path,
     confidence_threshold: float,
     taxonomy: dict[str, str] | None = None,
-    correction_log: CorrectionLog | None = None,
-    dismissal_log: DismissalLog | None = None,
+    session: Session | None = None,
 ) -> None:
     approve_all_remaining = False
+    left_for_you: list[Proposal] = []
 
     for index, proposal in enumerate(plan.proposals, start=1):
         if approve_all_remaining:
+            if _needs_your_eyes(proposal, confidence_threshold):
+                # [a]ll remaining means "the routine ones are fine" - it
+                # shouldn't quietly sweep in the two kinds of proposal this
+                # tool otherwise goes out of its way to make you look at: a
+                # guess below your own confidence threshold (visible only
+                # via --show-all in the first place) and a file the vision
+                # model flagged as handwriting, which is routed for review
+                # precisely because its category guess isn't trusted.
+                left_for_you.append(proposal)
+                continue
             proposal.approved = True
             continue
 
@@ -92,14 +96,14 @@ def review_plan(
                 break
             if choice in ("n", "no"):
                 proposal.approved = False
-                if dismissal_log is not None:
-                    _log_dismissal(proposal, dismissal_log)
+                if session is not None:
+                    session.record_dismissal(proposal)
                 break
             if choice in ("e", "edit"):
                 _edit_destination(proposal, watch_dir)
                 proposal.approved = True
-                if taxonomy is not None and correction_log is not None:
-                    _maybe_log_correction(proposal, watch_dir, taxonomy, correction_log)
+                if session is not None:
+                    session.record_correction(proposal, watch_dir)
                 break
             if choice in ("o", "open"):
                 _open_file(proposal.source)
@@ -112,57 +116,22 @@ def review_plan(
                 raise ReviewAborted
             print(f"unrecognized input {choice!r} - try y/n/e/o/a/q")
 
-
-def _maybe_log_correction(
-    proposal: Proposal, watch_dir: Path, taxonomy: dict[str, str], correction_log: CorrectionLog
-) -> None:
-    # Only a genuine category correction is worth logging - a same-category
-    # rename (or an edit that lands outside any configured taxonomy folder
-    # entirely, which _edit_destination() never validates) has nothing to
-    # say about whether the *classification* was wrong.
-    if proposal.edited_destination is None:
-        return
-    try:
-        relative = proposal.edited_destination.relative_to(watch_dir)
-    except ValueError:
-        return  # edited to somewhere outside watch_dir entirely
-
-    corrected_category = relative.parent.as_posix()
-    if corrected_category == proposal.category or corrected_category not in taxonomy:
-        return
-
-    correction_log.append(
-        Correction(
-            original_category=proposal.category,
-            corrected_category=corrected_category,
-            content_snippet=proposal.content_snippet,
-            timestamp=datetime.now(),
-        )
-    )
+    if left_for_you:
+        print(f"\n{len(left_for_you)} proposal(s) were left undecided rather than approved in bulk:")
+        for proposal in left_for_you:
+            why = (
+                "flagged for review (handwriting)"
+                if proposal.category == HANDWRITING_REVIEW_CATEGORY
+                else f"low confidence ({proposal.confidence:.0%})"
+            )
+            print(f"  {proposal.source.name}: {why}")
+        print("re-run to decide on them individually.")
 
 
-def _log_dismissal(proposal: Proposal, dismissal_log: DismissalLog) -> None:
-    try:
-        stat = proposal.source.stat()
-    except OSError:
-        return  # gone already somehow - nothing to remember
-
-    # Reuses extraction_cache's exact key shape (not proposal.source itself)
-    # so a dismissal recognizes the same file again even from a different
-    # watch_dir or after unrelated files nearby were reorganized.
-    record = FileRecord(
-        path=proposal.source,
-        size_bytes=stat.st_size,
-        modified_at=datetime.fromtimestamp(stat.st_mtime),
-        extension=proposal.source.suffix.lower(),
-    )
-    dismissal_log.append(
-        DismissedFile(
-            key=content_identity_key(record),
-            source_name=proposal.source.name,
-            category=proposal.category,
-            timestamp=datetime.now(),
-        )
+def _needs_your_eyes(proposal: Proposal, confidence_threshold: float) -> bool:
+    return (
+        proposal.confidence < confidence_threshold
+        or proposal.category == HANDWRITING_REVIEW_CATEGORY
     )
 
 
@@ -243,55 +212,29 @@ def run(
 ) -> None:
     """Scan configured dirs, build a plan, review it, execute approved moves."""
     config = load_config(config_path)
-    classifier = _build_classifier(config)
+    session = Session(config, _storage_paths())
     try:
-        classifier.check_ready()
+        session.check_ready()
     except ClassifierUnavailable as e:
         typer.echo(f"cannot start: {e}", err=True)
         raise typer.Exit(code=1)
-    journal = Journal(_DEFAULT_JOURNAL_PATH)
-    extraction_cache = ExtractionCache(_DEFAULT_EXTRACTION_CACHE_PATH)
-    correction_log = CorrectionLog(_DEFAULT_CORRECTIONS_PATH)
-    dismissal_log = DismissalLog(_DEFAULT_DISMISSALS_PATH)
-    dismissed_keys = set() if include_rejected else dismissal_log.dismissed_keys()
-    build_threshold = 0.0 if show_all else config.confidence_threshold
 
     any_proposals = False
 
-    for watch_dir in config.watch_dirs:
-        try:
-            scanned = scanner.scan(watch_dir, config.ignore_patterns)
-        except scanner.WatchDirNotFound as e:
-            # One misconfigured watch_dir (a typo, a moved/deleted folder)
-            # must not silently look identical to "nothing to organize" - say
-            # so clearly, and keep going with any other configured watch_dirs
-            # rather than aborting the whole run over one bad entry.
-            typer.echo(f"\nskipping {watch_dir}: {e}", err=True)
+    # Iterated lazily: quitting after the first watch dir must not have
+    # already spent LLM time classifying the ones you never looked at.
+    for result in session.scan(show_all=show_all, include_rejected=include_rejected, on_progress=_print_progress):
+        if result.error:
+            typer.echo(f"\nskipping {result.watch_dir}: {result.error}", err=True)
             continue
-        records = [cached_enrich(record, extraction_cache) for record in scanned]
 
-        if dismissed_keys:
-            kept, skipped = [], 0
-            for record in records:
-                if content_identity_key(record) in dismissed_keys:
-                    skipped += 1
-                else:
-                    kept.append(record)
-            records = kept
-            if skipped:
-                print(f"\n({skipped} previously-rejected file(s) in {watch_dir} skipped - use --include-rejected to review them again)")
-
-        plan = planner.build_plan(
-            records,
-            watch_dir,
-            classifier,
-            config.taxonomy,
-            build_threshold,
-            max_workers=config.classifier_max_concurrency,
-            on_progress=_print_progress if records else None,
-        )
-        if records:
-            print()  # end the \r progress line before any further output
+        watch_dir, plan = result.watch_dir, result.plan
+        if result.skipped_rejected:
+            print(
+                f"\n({result.skipped_rejected} previously-rejected file(s) in {watch_dir} skipped"
+                " - use --include-rejected to review them again)"
+            )
+        print()  # end the \r progress line before any further output
 
         if plan.failures:
             print(f"\n{len(plan.failures)} file(s) failed to classify due to an error (they'll be retried next run):")
@@ -305,14 +248,13 @@ def run(
         print(f"\n=== {watch_dir} ===")
         aborted = False
         try:
-            review_plan(plan, watch_dir, config.confidence_threshold, config.taxonomy, correction_log, dismissal_log)
+            review_plan(plan, watch_dir, config.confidence_threshold, config.taxonomy, session)
         except ReviewAborted:
             aborted = True
 
-        failures = executor.execute(plan, journal)
-        approved_count = sum(1 for p in plan.proposals if p.approved) - len(failures)
-        print(f"moved {approved_count} file(s) in {watch_dir} (batch {plan.batch_id})")
-        for proposal, error in failures:
+        report = session.execute(plan)
+        print(f"moved {len(report.moved)} file(s) in {watch_dir} (batch {plan.batch_id})")
+        for proposal, error in report.failures:
             print(f"  skipped {proposal.source.name}: {error}")
 
         if aborted:
@@ -331,25 +273,22 @@ def undo(
     ),
 ) -> None:
     """Undo the last run, or a specific batch id."""
-    journal = Journal(_DEFAULT_JOURNAL_PATH)
+    session = Session(paths=_storage_paths())
 
     if list_batches:
-        _print_batches(journal)
+        _print_batches(session)
         return
 
     try:
-        if batch_id:
-            undo_batch(journal, batch_id)
-        else:
-            undo_last(journal)
+        session.undo(batch_id)
     except UndoFailed as e:
         typer.echo(f"undo failed: {e}", err=True)
         raise typer.Exit(code=1)
     typer.echo("undone.")
 
 
-def _print_batches(journal: Journal) -> None:
-    batches = journal.list_batches()
+def _print_batches(session: Session) -> None:
+    batches = session.batches()
     if not batches:
         typer.echo("no batches recorded yet.")
         return
@@ -373,8 +312,7 @@ def corrections() -> None:
     review - purely informational, never fed back into classification
     automatically. A repeated pair is a signal your taxonomy hint for one
     or both categories may need tightening."""
-    log = CorrectionLog(_DEFAULT_CORRECTIONS_PATH)
-    pairs = log.summarize()
+    pairs = Session(paths=_storage_paths()).corrections_summary()
     if not pairs:
         typer.echo("no corrections recorded yet.")
         return
@@ -480,17 +418,21 @@ def taxonomy_test(
     checking whether a hint edit actually changes a file's classification,
     without running a full `siftr run` over the whole watch dir."""
     config = load_config(config_path)
-    classifier = _build_classifier(config)
+    session = Session(config, _storage_paths())
     try:
-        classifier.check_ready()
+        session.check_ready()
     except ClassifierUnavailable as e:
         typer.echo(f"cannot start: {e}", err=True)
         raise typer.Exit(code=1)
 
     record = enrich(scanner.build_record(file.expanduser().resolve()))
-    suggestion = classifier.classify(record, config.taxonomy)
+    suggestion = session.classifier.classify(record, config.taxonomy)
 
     typer.echo(f"category: {suggestion.category}")
+    # Which strategy answered, not just what it said. A surprising result
+    # is usually a routing surprise - a custom rule that didn't fire, an
+    # image that went to the text model - and that used to be invisible.
+    typer.echo(f"decided by: {suggestion.route or 'nothing matched'}")
     typer.echo(f"confidence: {suggestion.confidence:.0%}")
     typer.echo(f"reason: {suggestion.reason}")
     if suggestion.suggested_filename:
@@ -552,45 +494,6 @@ def rules_remove(
         typer.echo(f"error: {e}", err=True)
         raise typer.Exit(code=1)
     typer.echo(f"removed rule {pattern!r} from {target}")
-
-
-def _build_fast_classifier(config: Config) -> Classifier:
-    fast: Classifier = RuleBasedClassifier()
-    if config.custom_rules:
-        # User rules always win over the hardcoded extension rules - if you
-        # bothered to configure one, it should never lose to a generic
-        # built-in guess.
-        fast = HybridClassifier(CustomRuleClassifier(config.custom_rules), fast)
-    return fast
-
-
-def _build_classifier(config: Config) -> Classifier:
-    if config.classifier_backend == "ollama":
-        inner = OllamaClassifier(
-            config.classifier_model,
-            timeout_seconds=config.classifier_timeout_seconds,
-            vision_model=config.classifier_vision_model,
-            suggest_filenames_text=config.classifier_suggest_filenames_text,
-            suggest_filenames_vision=config.classifier_suggest_filenames_vision,
-            flag_handwriting=config.classifier_flag_handwriting,
-        )
-        cache = ClassificationCache(_DEFAULT_CACHE_PATH)
-        cached = CachingClassifier(
-            inner,
-            cache,
-            config.classifier_model,
-            config.classifier_vision_model,
-            config.classifier_suggest_filenames_text,
-            config.classifier_suggest_filenames_vision,
-            config.classifier_flag_handwriting,
-        )
-        fast = _build_fast_classifier(config)
-        if config.classifier_vision_model:
-            vision_model = config.classifier_vision_model
-            fast = DeferringClassifier(fast, lambda record: wants_vision_classification(record, vision_model))
-        fast = DeferringClassifier(fast, wants_content_aware_classification)
-        return HybridClassifier(fast, cached)
-    return _build_fast_classifier(config)
 
 
 if __name__ == "__main__":

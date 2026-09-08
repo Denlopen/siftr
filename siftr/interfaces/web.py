@@ -7,15 +7,20 @@ tool, not a multi-tenant service, so one in-memory state object per server
 process is the right level of complexity, not a database.
 
 Deliberately does not import anything from interfaces/cli.py (and vice
-versa) - each interface should depend only on core/storage, never on each
-other, so neither can develop a hidden coupling to the other's internals.
-The classifier-composition helper below is a small, intentional duplicate
-of cli.py's _build_classifier for exactly that reason.
+versa) - each interface should depend only on the layers beneath it, never
+on the other interface, so neither can develop a hidden coupling to the
+other's internals.
+
+That principle used to be served by duplicating cli.py's classifier
+composition and decision logging here, which kept costing us: the same fix
+had to land twice, correctly, in parallel, and once didn't. The duplicates
+are gone - both interfaces now drive siftr/session.py, which is underneath
+both of them rather than beside either.
 """
 
 from __future__ import annotations
 
-from datetime import datetime
+import threading
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
@@ -39,7 +44,6 @@ _CLIENT_HEADER = "x-siftr-client"
 _STATE_CHANGING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
 from siftr.config import (
-    Config,
     ConfigError,
     add_category,
     add_rule,
@@ -49,27 +53,10 @@ from siftr.config import (
     remove_category,
     remove_rule,
 )
-from siftr.core import executor, planner, scanner
-from siftr.core.classifier import (
-    Classifier,
-    ClassifierUnavailable,
-    CustomRuleClassifier,
-    DeferringClassifier,
-    HANDWRITING_REVIEW_CATEGORY,
-    HybridClassifier,
-    OllamaClassifier,
-    RuleBasedClassifier,
-    wants_content_aware_classification,
-    wants_vision_classification,
-)
-from siftr.core.undo import UndoFailed, undo_batch, undo_last
-from siftr.models import Correction, DismissedFile, FileRecord, Plan, Proposal
-from siftr.storage.cache import CachingClassifier, ClassificationCache
-from siftr.storage.corrections import CorrectionLog
-from siftr.storage.dismissed import DismissalLog
-from siftr.storage.extraction_cache import ExtractionCache, cached_enrich
-from siftr.storage.extraction_cache import make_key as content_identity_key
-from siftr.storage.journal import Journal
+from siftr.core.classifier import ClassifierUnavailable, HANDWRITING_REVIEW_CATEGORY
+from siftr.core.undo import UndoFailed
+from siftr.models import Plan, Proposal
+from siftr.session import DirectoryResult, Session, StoragePaths
 
 _DEFAULT_JOURNAL_PATH = Path("~/.config/siftr/journal.jsonl").expanduser()
 _DEFAULT_CACHE_PATH = Path("~/.config/siftr/classify_cache.jsonl").expanduser()
@@ -78,81 +65,6 @@ _DEFAULT_CORRECTIONS_PATH = Path("~/.config/siftr/corrections.jsonl").expanduser
 _DEFAULT_DISMISSALS_PATH = Path("~/.config/siftr/dismissed.jsonl").expanduser()
 
 _STATIC_DIR = Path(__file__).resolve().parent / "web_static"
-
-
-def _build_fast_classifier(config: Config, cache_path: Path = _DEFAULT_CACHE_PATH) -> Classifier:
-    fast: Classifier = RuleBasedClassifier()
-    if config.custom_rules:
-        fast = HybridClassifier(CustomRuleClassifier(config.custom_rules), fast)
-    return fast
-
-
-def _build_classifier(config: Config, cache_path: Path = _DEFAULT_CACHE_PATH) -> Classifier:
-    # Mirrors interfaces/cli.py's _build_classifier exactly - see the module
-    # docstring for why this is a small intentional duplicate rather than a
-    # shared import between the two interfaces.
-    if config.classifier_backend == "ollama":
-        inner = OllamaClassifier(
-            config.classifier_model,
-            timeout_seconds=config.classifier_timeout_seconds,
-            vision_model=config.classifier_vision_model,
-            suggest_filenames_text=config.classifier_suggest_filenames_text,
-            suggest_filenames_vision=config.classifier_suggest_filenames_vision,
-            flag_handwriting=config.classifier_flag_handwriting,
-        )
-        cache = ClassificationCache(cache_path)
-        cached = CachingClassifier(
-            inner,
-            cache,
-            config.classifier_model,
-            config.classifier_vision_model,
-            config.classifier_suggest_filenames_text,
-            config.classifier_suggest_filenames_vision,
-            config.classifier_flag_handwriting,
-        )
-        fast = _build_fast_classifier(config, cache_path)
-        if config.classifier_vision_model:
-            vision_model = config.classifier_vision_model
-            fast = DeferringClassifier(fast, lambda record: wants_vision_classification(record, vision_model))
-        fast = DeferringClassifier(fast, wants_content_aware_classification)
-        return HybridClassifier(fast, cached)
-    return _build_fast_classifier(config, cache_path)
-
-
-def _log_dismissal(proposal: Proposal, dismissal_log: DismissalLog) -> None:
-    # Mirrors interfaces/cli.py's _log_dismissal exactly - see the module
-    # docstring for why this is a small intentional duplicate.
-    try:
-        stat = proposal.source.stat()
-    except OSError:
-        return  # gone already somehow - nothing to remember
-    record = FileRecord(
-        path=proposal.source, size_bytes=stat.st_size,
-        modified_at=datetime.fromtimestamp(stat.st_mtime), extension=proposal.source.suffix.lower(),
-    )
-    dismissal_log.append(DismissedFile(
-        key=content_identity_key(record), source_name=proposal.source.name,
-        category=proposal.category, timestamp=datetime.now(),
-    ))
-
-
-def _maybe_log_correction(
-    proposal: Proposal, watch_dir: Path, taxonomy: dict[str, str], correction_log: CorrectionLog
-) -> None:
-    # Mirrors interfaces/cli.py's _maybe_log_correction exactly.
-    if proposal.edited_destination is None:
-        return
-    try:
-        relative = proposal.edited_destination.relative_to(watch_dir)
-    except ValueError:
-        return  # edited to somewhere outside watch_dir entirely
-    corrected_category = relative.parent.as_posix()
-    if corrected_category == proposal.category or corrected_category not in taxonomy:
-        return
-    correction_log.append(Correction(
-        original_category=proposal.category, corrected_category=corrected_category,
-        content_snippet=proposal.content_snippet, timestamp=datetime.now(),
-    ))
 
 
 class _State:
@@ -164,22 +76,43 @@ class _State:
     whole lifetime, never reset to 0 on a fresh /api/run - two browser tabs
     (or one tab that just hasn't refreshed) holding ids from a run that's
     since been replaced must get a clean 404 on the old id, never silently
-    land on a same-numbered proposal from the new run instead."""
+    land on a same-numbered proposal from the new run instead.
+
+    `lock` serializes the request handlers that read-then-write this state.
+    FastAPI runs a plain `def` endpoint in a threadpool, so "one user, one
+    browser" still means genuinely concurrent handlers: two /api/run calls
+    could both pass the pending-proposals guard before either stored a
+    plan, and a double-clicked Execute could run the same plan twice.
+    Held across the whole of a scan, which can take minutes - that's
+    intended, since executing a plan while a rescan is replacing it is
+    exactly the interleaving worth refusing."""
 
     def __init__(self) -> None:
+        self.lock = threading.Lock()
         self.plans: list[Plan] = []
         self.proposals: dict[int, Proposal] = {}
         self.proposal_watch_dir: dict[int, Path] = {}
-        self.taxonomy: dict[str, str] = {}
+        self.session: Session | None = None
+        self.confidence_threshold = 0.0
         self._next_id = 0
 
-    def load(self, plans: list[Plan], watch_dirs: list[Path], taxonomy: dict[str, str]) -> None:
-        self.plans = plans
+    def load(
+        self,
+        planned: list[DirectoryResult],
+        session: Session,
+        confidence_threshold: float = 0.0,
+    ) -> None:
+        self.plans = [d.plan for d in planned]
         self.proposals = {}
         self.proposal_watch_dir = {}
-        self.taxonomy = taxonomy
-        for plan, watch_dir in zip(plans, watch_dirs):
-            for proposal in plan.proposals:
+        self.session = session
+        # Always your configured threshold, never the (possibly zeroed)
+        # one a show_all scan built with - it's what marks a proposal as
+        # one you should look at rather than approve in bulk.
+        self.confidence_threshold = confidence_threshold
+        for directory in planned:
+            watch_dir = directory.watch_dir
+            for proposal in directory.plan.proposals:
                 self.proposals[self._next_id] = proposal
                 self.proposal_watch_dir[self._next_id] = watch_dir
                 self._next_id += 1
@@ -237,8 +170,18 @@ def create_app(
     CLI tests redirect cli.py's _DEFAULT_* constants."""
     app = FastAPI(title="siftr")
     state = _State()
-    correction_log = CorrectionLog(corrections_path)
-    dismissal_log = DismissalLog(dismissals_path)
+    storage = StoragePaths(
+        journal=journal_path,
+        classification_cache=cache_path,
+        extraction_cache=extraction_cache_path,
+        corrections=corrections_path,
+        dismissals=dismissals_path,
+    )
+    # Config-less on purpose: recording a decision, executing an approved
+    # plan, and reading past runs all work on what siftr has already
+    # written. Only scanning needs a loadable config, and /api/run builds
+    # its own Session with one.
+    decisions = Session(paths=storage)
 
     @app.middleware("http")
     async def _require_client_header(request: Request, call_next):
@@ -248,77 +191,65 @@ def create_app(
 
     @app.post("/api/run")
     def run_scan(body: RunRequest = RunRequest()):
-        if state.plans and not body.force:
-            # A second scan before the first plan's decisions were executed
-            # would otherwise silently throw away everything already
-            # approved/rejected/edited, with no way to get it back - refuse
-            # by default, same as this whole project refuses to discard a
-            # human decision without being asked to.
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    f"{len(state.proposals)} proposal(s) from a previous run haven't been executed yet - "
-                    "execute or discard them first, or pass force=true to rescan and discard them."
-                ),
-            )
+        with state.lock:
+            if state.proposals and not body.force:
+                # A second scan before the first plan's decisions were
+                # executed would otherwise silently throw away everything
+                # already approved/rejected/edited, with no way to get it
+                # back - refuse by default, same as this whole project
+                # refuses to discard a human decision without being asked.
+                #
+                # Guarded on the proposals, not on the plans: a scan that
+                # finds nothing to organize still produces one (empty) plan
+                # per watch dir, so guarding on those made every rescan
+                # after an empty one refuse with "0 proposal(s) haven't
+                # been executed yet" - nothing pending, nothing to protect,
+                # and no way past it but to discard.
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"{len(state.proposals)} proposal(s) from a previous run haven't been executed yet - "
+                        "execute or discard them first, or pass force=true to rescan and discard them."
+                    ),
+                )
 
-        try:
-            config = load_config(config_path)
-        except ConfigError as e:
-            raise HTTPException(status_code=400, detail=str(e)) from e
-
-        classifier = _build_classifier(config, cache_path)
-        try:
-            classifier.check_ready()
-        except ClassifierUnavailable as e:
-            raise HTTPException(status_code=503, detail=str(e)) from e
-
-        extraction_cache = ExtractionCache(extraction_cache_path)
-        dismissed_keys = set() if body.include_rejected else dismissal_log.dismissed_keys()
-        build_threshold = 0.0 if body.show_all else config.confidence_threshold
-
-        plans: list[Plan] = []
-        used_watch_dirs: list[Path] = []
-        directory_errors: list[str] = []
-        skipped_rejected = 0
-        for watch_dir in config.watch_dirs:
             try:
-                scanned = scanner.scan(watch_dir, config.ignore_patterns)
-            except scanner.WatchDirNotFound as e:
-                # One misconfigured watch_dir must not silently look
-                # identical to "nothing to organize" - report it, and keep
-                # scanning any other configured watch_dirs.
-                directory_errors.append(str(e))
-                continue
-            records = [cached_enrich(record, extraction_cache) for record in scanned]
+                config = load_config(config_path)
+            except ConfigError as e:
+                raise HTTPException(status_code=400, detail=str(e)) from e
 
-            if dismissed_keys:
-                kept = []
-                for record in records:
-                    if content_identity_key(record) in dismissed_keys:
-                        skipped_rejected += 1
-                    else:
-                        kept.append(record)
-                records = kept
+            session = Session(config, storage)
+            try:
+                session.check_ready()
+            except ClassifierUnavailable as e:
+                raise HTTPException(status_code=503, detail=str(e)) from e
 
-            plan = planner.build_plan(
-                records, watch_dir, classifier, config.taxonomy, build_threshold,
-                max_workers=config.classifier_max_concurrency,
-            )
-            plans.append(plan)
-            used_watch_dirs.append(watch_dir)
+            planned: list[DirectoryResult] = []
+            directory_errors: list[str] = []
+            skipped_rejected = 0
+            for result in session.scan(show_all=body.show_all, include_rejected=body.include_rejected):
+                if result.error:
+                    directory_errors.append(result.error)
+                    continue
+                planned.append(result)
+                skipped_rejected += result.skipped_rejected
 
-        state.load(plans, used_watch_dirs, config.taxonomy)
-        return {
-            "proposals": [_proposal_json(i, p) for i, p in state.proposals.items()],
-            "failures": [{"name": name, "reason": reason} for plan in plans for name, reason in plan.failures],
-            "directory_errors": directory_errors,
-            "skipped_rejected": skipped_rejected,
-        }
+            state.load(planned, session, config.confidence_threshold)
+            return {
+                "proposals": [
+                    _proposal_json(i, p, state.confidence_threshold) for i, p in state.proposals.items()
+                ],
+                "failures": [
+                    {"name": name, "reason": reason}
+                    for d in planned for name, reason in d.plan.failures
+                ],
+                "directory_errors": directory_errors,
+                "skipped_rejected": skipped_rejected,
+            }
 
     @app.get("/api/proposals")
     def list_proposals():
-        return {"proposals": [_proposal_json(i, p) for i, p in state.proposals.items()]}
+        return {"proposals": [_proposal_json(i, p, state.confidence_threshold) for i, p in state.proposals.items()]}
 
     @app.get("/api/proposals/{proposal_id}/file")
     def get_proposal_file(proposal_id: int):
@@ -334,55 +265,55 @@ def create_app(
 
     @app.post("/api/proposals/{proposal_id}")
     def update_proposal(proposal_id: int, body: ProposalAction):
-        proposal = state.proposals.get(proposal_id)
-        if proposal is None:
-            raise HTTPException(status_code=404, detail="no such proposal")
+        with state.lock:
+            proposal = state.proposals.get(proposal_id)
+            if proposal is None:
+                raise HTTPException(status_code=404, detail="no such proposal")
 
-        if body.action == "approve":
-            proposal.approved = True
-        elif body.action == "reject":
-            proposal.approved = False
-            _log_dismissal(proposal, dismissal_log)
-        elif body.action == "edit":
-            if not body.destination:
-                raise HTTPException(status_code=400, detail="destination is required for an edit")
-            proposal.edited_destination = Path(body.destination)
-            proposal.approved = True
-            watch_dir = state.proposal_watch_dir.get(proposal_id)
-            if watch_dir is not None:
-                _maybe_log_correction(proposal, watch_dir, state.taxonomy, correction_log)
-        else:
-            raise HTTPException(status_code=400, detail=f"unknown action {body.action!r}")
+            if body.action == "approve":
+                proposal.approved = True
+            elif body.action == "reject":
+                proposal.approved = False
+                decisions.record_dismissal(proposal)
+            elif body.action == "edit":
+                if not body.destination:
+                    raise HTTPException(status_code=400, detail="destination is required for an edit")
+                proposal.edited_destination = Path(body.destination)
+                proposal.approved = True
+                watch_dir = state.proposal_watch_dir.get(proposal_id)
+                if watch_dir is not None:
+                    # The run's own Session, so a correction is recorded
+                    # against the taxonomy that actually produced this
+                    # proposal - not whatever the config says now, which a
+                    # taxonomy edit in another tab may already have changed.
+                    state.session.record_correction(proposal, watch_dir)
+            else:
+                raise HTTPException(status_code=400, detail=f"unknown action {body.action!r}")
 
-        return _proposal_json(proposal_id, proposal)
+            return _proposal_json(proposal_id, proposal, state.confidence_threshold)
 
     @app.post("/api/execute")
     def execute_approved():
-        if not state.plans:
-            raise HTTPException(status_code=400, detail="no plan to execute - call /api/run first")
+        with state.lock:
+            if not state.plans:
+                raise HTTPException(status_code=400, detail="no plan to execute - call /api/run first")
 
-        journal = Journal(journal_path)
-        results = []
-        for plan in state.plans:
-            failures = executor.execute(plan, journal)
-            moved = sum(1 for p in plan.proposals if p.approved) - len(failures)
-            results.append({
-                "batch_id": plan.batch_id,
-                "moved": moved,
-                "failures": [{"source": str(p.source), "error": str(e)} for p, e in failures],
-            })
+            results = []
+            for plan in state.plans:
+                report = decisions.execute(plan)
+                results.append({
+                    "batch_id": plan.batch_id,
+                    "moved": len(report.moved),
+                    "failures": [{"source": str(p.source), "error": str(e)} for p, e in report.failures],
+                })
 
-        state.clear()
-        return {"results": results}
+            state.clear()
+            return {"results": results}
 
     @app.post("/api/undo")
     def undo(body: UndoRequest = UndoRequest()):
-        journal = Journal(journal_path)
         try:
-            if body.batch_id:
-                undo_batch(journal, body.batch_id)
-            else:
-                undo_last(journal)
+            decisions.undo(body.batch_id)
         except UndoFailed as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
         return {"status": "undone"}
@@ -391,7 +322,7 @@ def create_app(
     def list_corrections():
         return [
             {"original": original, "corrected": corrected, "count": count, "snippet": snippet}
-            for (original, corrected), count, snippet in correction_log.summarize()
+            for (original, corrected), count, snippet in decisions.corrections_summary()
         ]
 
     # --- taxonomy/rules management - thin wrappers around config.py's own
@@ -466,7 +397,6 @@ def create_app(
 
     @app.get("/api/batches")
     def list_batches():
-        journal = Journal(journal_path)
         return [
             {
                 "batch_id": b.batch_id,
@@ -474,7 +404,7 @@ def create_app(
                 "file_count": b.file_count,
                 "reverted_count": b.reverted_count,
             }
-            for b in journal.list_batches()
+            for b in decisions.batches()
         ]
 
     if _STATIC_DIR.exists():
@@ -486,7 +416,7 @@ def create_app(
     return app
 
 
-def _proposal_json(proposal_id: int, proposal: Proposal) -> dict:
+def _proposal_json(proposal_id: int, proposal: Proposal, confidence_threshold: float = 0.0) -> dict:
     return {
         "id": proposal_id,
         "source": str(proposal.source),
@@ -498,4 +428,5 @@ def _proposal_json(proposal_id: int, proposal: Proposal) -> dict:
         "renamed": proposal.final_destination.name != proposal.source.name,
         "approved": proposal.approved,
         "needs_review": proposal.category == HANDWRITING_REVIEW_CATEGORY,
+        "low_confidence": proposal.confidence < confidence_threshold,
     }

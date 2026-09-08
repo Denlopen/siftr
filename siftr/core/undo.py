@@ -31,6 +31,7 @@ def undo_batch(journal: Journal, batch_id: str) -> None:
     # collision during a run. Collect failures and keep going, then report
     # all of them together at the end instead of stopping at the first one.
     failures: list[UndoFailed] = []
+    reverted: list[ActionLogEntry] = []
     for entry in entries:
         if entry.reverted:
             continue
@@ -39,7 +40,12 @@ def undo_batch(journal: Journal, batch_id: str) -> None:
         except UndoFailed as e:
             failures.append(e)
             continue
-        journal.mark_entry_reverted(entry)
+        reverted.append(entry)
+
+    # One rewrite for the whole batch rather than one per file - see
+    # Journal.mark_entries_reverted for why deferring the marks until every
+    # revert has been attempted is safe.
+    journal.mark_entries_reverted(reverted)
 
     if failures:
         detail = "; ".join(str(e) for e in failures)

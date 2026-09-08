@@ -140,3 +140,57 @@ def test_list_batches_uses_the_batchs_first_entry_timestamp(tmp_path: Path):
     [batch] = journal.list_batches()
 
     assert batch.timestamp.replace(microsecond=0) == entry.timestamp.replace(microsecond=0)
+
+
+# --- resilience --------------------------------------------------------------
+
+
+def test_a_truncated_final_line_does_not_make_the_whole_journal_unreadable(tmp_path: Path):
+    # The regression this exists for: a crash partway through append()
+    # leaves a half-written last line, and json.loads() raising on it used
+    # to take down every reader - undo, undo --list, and the web history
+    # panel - permanently, over one bad line in an otherwise good file.
+    path = tmp_path / "journal.jsonl"
+    journal = Journal(path)
+    journal.append(_entry("batch-1", "kept.txt"))
+    with path.open("a", encoding="utf-8") as f:
+        f.write('{"source": "/watched/half', )  # interrupted mid-write
+
+    assert [e.batch_id for e in journal.entries_for_batch("batch-1")] == ["batch-1"]
+    assert journal.last_batch_id() == "batch-1"
+    assert [b.batch_id for b in journal.list_batches()] == ["batch-1"]
+
+
+def test_a_damaged_line_is_skipped_but_left_on_disk(tmp_path: Path):
+    # Never repair in place: rewriting the journal to drop the bad bytes is
+    # how a recoverable problem becomes an unrecoverable one.
+    path = tmp_path / "journal.jsonl"
+    journal = Journal(path)
+    journal.append(_entry("batch-1"))
+    with path.open("a", encoding="utf-8") as f:
+        f.write("not json at all\n")
+
+    journal.list_batches()
+
+    assert "not json at all" in path.read_text()
+
+
+def test_a_line_missing_required_fields_is_skipped_not_raised(tmp_path: Path):
+    path = tmp_path / "journal.jsonl"
+    journal = Journal(path)
+    journal.append(_entry("batch-1"))
+    with path.open("a", encoding="utf-8") as f:
+        f.write('{"source": "/watched/x"}\n')  # valid JSON, missing everything else
+
+    assert len(journal.entries_for_batch("batch-1")) == 1
+
+
+def test_rewrite_leaves_no_temp_file_behind(tmp_path: Path):
+    path = tmp_path / "journal.jsonl"
+    journal = Journal(path)
+    entry = _entry("batch-1")
+    journal.append(entry)
+
+    journal.mark_entry_reverted(entry)
+
+    assert [p.name for p in tmp_path.iterdir()] == ["journal.jsonl"]

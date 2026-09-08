@@ -6,18 +6,13 @@ from typer.testing import CliRunner
 
 import siftr.core.classifier as classifier_module
 import siftr.interfaces.cli as cli_module
+import siftr.session as session_module
+from siftr.ai import ollama_client
 from siftr.ai.ollama_client import OllamaError
-from siftr.core.classifier import (
-    CustomRuleClassifier,
-    DeferringClassifier,
-    HybridClassifier,
-    RuleBasedClassifier,
-    wants_content_aware_classification,
-)
 from siftr.interfaces.cli import ReviewAborted, app, review_plan
-from siftr.models import FileRecord, Plan, Proposal
-from siftr.storage.cache import CachingClassifier
+from siftr.models import Correction, Plan, Proposal
 from siftr.storage.corrections import CorrectionLog
+from siftr.session import Session, StoragePaths
 from siftr.storage.dismissed import DismissalLog
 
 
@@ -34,6 +29,27 @@ def _proposal(watch_dir: Path, name: str, confidence: float = 1.0) -> Proposal:
         reason="test",
         confidence=confidence,
     )
+
+
+def _session(tmp_path: Path, taxonomy: dict[str, str] | None = None) -> Session:
+    """A Session whose every storage path is inside tmp_path, so nothing a
+    review test records can reach the real ~/.config/siftr."""
+    from siftr.config import Config
+
+    config = Config(
+        watch_dirs=[tmp_path], ignore_patterns=[], taxonomy=taxonomy or {"Images/Photos": "photos"},
+        custom_rules=[], confidence_threshold=0.6, classifier_backend="rules",
+        classifier_model="llama3.2", classifier_timeout_seconds=30.0, classifier_vision_model=None,
+        classifier_max_concurrency=4, classifier_suggest_filenames_text=False,
+        classifier_suggest_filenames_vision=False, classifier_flag_handwriting=False,
+    )
+    return Session(config, StoragePaths(
+        journal=tmp_path / "journal.jsonl",
+        classification_cache=tmp_path / "classify_cache.jsonl",
+        extraction_cache=tmp_path / "extraction_cache.jsonl",
+        corrections=tmp_path / "corrections.jsonl",
+        dismissals=tmp_path / "dismissed.jsonl",
+    ))
 
 
 def _plan(*proposals: Proposal) -> Plan:
@@ -96,10 +112,11 @@ TAXONOMY_FOR_CORRECTIONS = {"Images/Photos": "photos", "Documents/Forms": "forms
 
 def test_edit_to_a_different_taxonomy_category_logs_a_correction(tmp_path, monkeypatch):
     proposal = _proposal(tmp_path, "a.jpg")
-    log = CorrectionLog(tmp_path / "corrections.jsonl")
+    session = _session(tmp_path, taxonomy=TAXONOMY_FOR_CORRECTIONS)
+    log = CorrectionLog(session.paths.corrections)
     _scripted_input(monkeypatch, "e", "Documents/Forms/a.jpg")
 
-    review_plan(_plan(proposal), tmp_path, confidence_threshold=0.6, taxonomy=TAXONOMY_FOR_CORRECTIONS, correction_log=log)
+    review_plan(_plan(proposal), tmp_path, confidence_threshold=0.6, taxonomy=TAXONOMY_FOR_CORRECTIONS, session=session)
 
     [correction] = log.all()
     assert correction.original_category == "Images/Photos"
@@ -108,31 +125,34 @@ def test_edit_to_a_different_taxonomy_category_logs_a_correction(tmp_path, monke
 
 def test_edit_within_the_same_category_does_not_log_a_correction(tmp_path, monkeypatch):
     proposal = _proposal(tmp_path, "a.jpg")
-    log = CorrectionLog(tmp_path / "corrections.jsonl")
+    session = _session(tmp_path, taxonomy=TAXONOMY_FOR_CORRECTIONS)
+    log = CorrectionLog(session.paths.corrections)
     _scripted_input(monkeypatch, "e", "Images/Photos/renamed.jpg")
 
-    review_plan(_plan(proposal), tmp_path, confidence_threshold=0.6, taxonomy=TAXONOMY_FOR_CORRECTIONS, correction_log=log)
+    review_plan(_plan(proposal), tmp_path, confidence_threshold=0.6, taxonomy=TAXONOMY_FOR_CORRECTIONS, session=session)
 
     assert log.all() == []
 
 
 def test_edit_to_a_non_taxonomy_folder_does_not_log_a_correction(tmp_path, monkeypatch):
     proposal = _proposal(tmp_path, "a.jpg")
-    log = CorrectionLog(tmp_path / "corrections.jsonl")
+    session = _session(tmp_path, taxonomy=TAXONOMY_FOR_CORRECTIONS)
+    log = CorrectionLog(session.paths.corrections)
     _scripted_input(monkeypatch, "e", "SomeRandomFolder/a.jpg")
 
-    review_plan(_plan(proposal), tmp_path, confidence_threshold=0.6, taxonomy=TAXONOMY_FOR_CORRECTIONS, correction_log=log)
+    review_plan(_plan(proposal), tmp_path, confidence_threshold=0.6, taxonomy=TAXONOMY_FOR_CORRECTIONS, session=session)
 
     assert log.all() == []
 
 
 def test_edit_outside_watch_dir_does_not_log_a_correction(tmp_path, monkeypatch):
     proposal = _proposal(tmp_path, "a.jpg")
-    log = CorrectionLog(tmp_path / "corrections.jsonl")
+    session = _session(tmp_path, taxonomy=TAXONOMY_FOR_CORRECTIONS)
+    log = CorrectionLog(session.paths.corrections)
     elsewhere = tmp_path.parent / "elsewhere" / "a.jpg"
     _scripted_input(monkeypatch, "e", str(elsewhere))
 
-    review_plan(_plan(proposal), tmp_path, confidence_threshold=0.6, taxonomy=TAXONOMY_FOR_CORRECTIONS, correction_log=log)
+    review_plan(_plan(proposal), tmp_path, confidence_threshold=0.6, taxonomy=TAXONOMY_FOR_CORRECTIONS, session=session)
 
     assert log.all() == []
 
@@ -153,10 +173,11 @@ def test_review_plan_without_taxonomy_or_correction_log_never_logs_or_raises(tmp
 def test_rejecting_a_proposal_logs_a_dismissal(tmp_path, monkeypatch):
     (tmp_path / "a.jpg").write_bytes(b"fake image bytes")
     proposal = _proposal(tmp_path, "a.jpg")
-    log = DismissalLog(tmp_path / "dismissed.jsonl")
+    session = _session(tmp_path)
+    log = DismissalLog(session.paths.dismissals)
     _scripted_input(monkeypatch, "n")
 
-    review_plan(_plan(proposal), tmp_path, confidence_threshold=0.6, dismissal_log=log)
+    review_plan(_plan(proposal), tmp_path, confidence_threshold=0.6, session=session)
 
     [dismissal] = log.all()
     assert dismissal.source_name == "a.jpg"
@@ -166,10 +187,11 @@ def test_rejecting_a_proposal_logs_a_dismissal(tmp_path, monkeypatch):
 def test_approving_a_proposal_does_not_log_a_dismissal(tmp_path, monkeypatch):
     (tmp_path / "a.jpg").write_bytes(b"fake image bytes")
     proposal = _proposal(tmp_path, "a.jpg")
-    log = DismissalLog(tmp_path / "dismissed.jsonl")
+    session = _session(tmp_path)
+    log = DismissalLog(session.paths.dismissals)
     _scripted_input(monkeypatch, "y")
 
-    review_plan(_plan(proposal), tmp_path, confidence_threshold=0.6, dismissal_log=log)
+    review_plan(_plan(proposal), tmp_path, confidence_threshold=0.6, session=session)
 
     assert log.all() == []
 
@@ -186,10 +208,11 @@ def test_rejecting_a_proposal_without_a_dismissal_log_never_raises(tmp_path, mon
 
 def test_rejecting_a_proposal_whose_source_no_longer_exists_does_not_raise(tmp_path, monkeypatch):
     proposal = _proposal(tmp_path, "gone.jpg")  # never created on disk
-    log = DismissalLog(tmp_path / "dismissed.jsonl")
+    session = _session(tmp_path)
+    log = DismissalLog(session.paths.dismissals)
     _scripted_input(monkeypatch, "n")
 
-    review_plan(_plan(proposal), tmp_path, confidence_threshold=0.6, dismissal_log=log)  # must not raise
+    review_plan(_plan(proposal), tmp_path, confidence_threshold=0.6, session=session)  # must not raise
 
     assert log.all() == []
 
@@ -679,13 +702,13 @@ classifier:
 """
     )
     seen_kwargs = {}
-    real_build_plan = cli_module.planner.build_plan
+    real_build_plan = session_module.planner.build_plan
 
     def _spy(*args, **kwargs):
         seen_kwargs.update(kwargs)
         return real_build_plan(*args, **kwargs)
 
-    monkeypatch.setattr(cli_module.planner, "build_plan", _spy)
+    monkeypatch.setattr(session_module.planner, "build_plan", _spy)
 
     CliRunner().invoke(app, ["run", "--config", str(config_path)], input="y\n")
 
@@ -795,7 +818,7 @@ def test_corrections_command_on_empty_log(isolated_corrections):
 
 def test_corrections_command_shows_recorded_pairs(isolated_corrections):
     log = CorrectionLog(isolated_corrections)
-    log.append(cli_module.Correction(
+    log.append(Correction(
         original_category="University/Lecture Materials",
         corrected_category="University/Coursework",
         content_snippet="test",
@@ -810,7 +833,7 @@ def test_corrections_command_shows_recorded_pairs(isolated_corrections):
 
 def test_corrections_command_shows_a_content_snippet_preview(isolated_corrections):
     log = CorrectionLog(isolated_corrections)
-    log.append(cli_module.Correction(
+    log.append(Correction(
         original_category="University/Lecture Materials",
         corrected_category="University/Coursework",
         content_snippet="Tutorial 5\nSTUDENT DETAILS: JANE STUDENT, MATRIC NO X123456",
@@ -825,7 +848,7 @@ def test_corrections_command_shows_a_content_snippet_preview(isolated_correction
 
 def test_corrections_command_truncates_a_long_snippet_preview(isolated_corrections):
     log = CorrectionLog(isolated_corrections)
-    log.append(cli_module.Correction(
+    log.append(Correction(
         original_category="A", corrected_category="B", content_snippet="x" * 200, timestamp=datetime.now(),
     ))
 
@@ -837,7 +860,7 @@ def test_corrections_command_truncates_a_long_snippet_preview(isolated_correctio
 
 def test_corrections_command_has_no_preview_line_when_snippet_is_none(isolated_corrections):
     log = CorrectionLog(isolated_corrections)
-    log.append(cli_module.Correction(
+    log.append(Correction(
         original_category="A", corrected_category="B", content_snippet=None, timestamp=datetime.now(),
     ))
 
@@ -915,117 +938,3 @@ classifier:
     assert "invoice.pdf" in result.output
     assert "connection refused" in result.output
     assert (watch_dir / "invoice.pdf").exists()  # never touched - a failure never becomes a move
-
-
-# --- _build_classifier ------------------------------------------------------
-
-
-def _config(**overrides):
-    from siftr.config import Config
-
-    defaults = dict(
-        watch_dirs=[Path("~/Downloads")],
-        ignore_patterns=[],
-        taxonomy={"Images/Photos": "photos"},
-        custom_rules=[],
-        confidence_threshold=0.6,
-        classifier_backend="rules",
-        classifier_model="llama3.2",
-        classifier_timeout_seconds=30.0,
-        classifier_vision_model=None,
-        classifier_max_concurrency=4,
-        classifier_suggest_filenames_text=False,
-        classifier_suggest_filenames_vision=False,
-        classifier_flag_handwriting=False,
-    )
-    return Config(**{**defaults, **overrides})
-
-
-def test_rules_backend_is_not_wrapped_in_a_cache():
-    classifier = cli_module._build_classifier(_config(classifier_backend="rules"))
-
-    assert isinstance(classifier, RuleBasedClassifier)
-
-
-def test_no_custom_rules_configured_never_adds_a_wrapper():
-    classifier = cli_module._build_classifier(_config(classifier_backend="rules", custom_rules=[]))
-
-    assert isinstance(classifier, RuleBasedClassifier)  # not wrapped in a HybridClassifier for nothing
-
-
-def test_custom_rules_are_tried_before_the_hardcoded_extension_rule():
-    classifier = cli_module._build_classifier(
-        _config(classifier_backend="rules", custom_rules=[("*.zip", "Backups")])
-    )
-
-    assert isinstance(classifier, HybridClassifier)
-    assert isinstance(classifier.fast, CustomRuleClassifier)
-    assert isinstance(classifier.fallback, RuleBasedClassifier)
-
-
-def test_a_custom_rule_wins_over_the_hardcoded_extension_rule(tmp_path):
-    # backup.zip would normally go to Code/Archives via RuleBasedClassifier's
-    # hardcoded extension rule - a configured custom rule must override that
-    classifier = cli_module._build_classifier(
-        _config(classifier_backend="rules", custom_rules=[("*.zip", "Backups")])
-    )
-    record = FileRecord(
-        path=tmp_path / "backup.zip", size_bytes=1, modified_at=datetime.now(), extension=".zip",
-    )
-
-    suggestion = classifier.classify(record, {"Backups": "zipped backups", "Code/Archives": "source archives"})
-
-    assert suggestion.category == "Backups"
-
-
-def test_ollama_backend_with_custom_rules_wraps_the_fast_path(tmp_path, monkeypatch):
-    monkeypatch.setattr(cli_module, "_DEFAULT_CACHE_PATH", tmp_path / "classify_cache.jsonl")
-
-    classifier = cli_module._build_classifier(
-        _config(classifier_backend="ollama", custom_rules=[("*.ics", "Calendar")])
-    )
-
-    assert isinstance(classifier, HybridClassifier)
-    assert isinstance(classifier.fast, DeferringClassifier)  # the archive-peeking layer, outermost
-    assert isinstance(classifier.fast.inner, HybridClassifier)  # custom rules -> extension rules
-    assert isinstance(classifier.fast.inner.fast, CustomRuleClassifier)
-    assert isinstance(classifier.fast.inner.fallback, RuleBasedClassifier)
-
-
-def test_ollama_backend_tries_rules_first_then_a_cached_llm(tmp_path, monkeypatch):
-    monkeypatch.setattr(cli_module, "_DEFAULT_CACHE_PATH", tmp_path / "classify_cache.jsonl")
-
-    classifier = cli_module._build_classifier(_config(classifier_backend="ollama"))
-
-    assert isinstance(classifier, HybridClassifier)
-    assert isinstance(classifier.fast, DeferringClassifier)
-    assert classifier.fast.wants_fallback is wants_content_aware_classification
-    assert isinstance(classifier.fast.inner, RuleBasedClassifier)
-    assert isinstance(classifier.fallback, CachingClassifier)
-
-
-def test_ollama_backend_with_a_vision_model_wraps_the_fast_path_so_vision_actually_runs(tmp_path, monkeypatch):
-    # without this wrapper, RuleBasedClassifier's extension rule for images
-    # always wins via HybridClassifier and the vision model (and anything
-    # gated on it) never gets called for a real image file
-    monkeypatch.setattr(cli_module, "_DEFAULT_CACHE_PATH", tmp_path / "classify_cache.jsonl")
-
-    classifier = cli_module._build_classifier(_config(classifier_backend="ollama", classifier_vision_model="llava:7b"))
-
-    assert isinstance(classifier, HybridClassifier)
-    assert isinstance(classifier.fast, DeferringClassifier)
-    assert classifier.fast.wants_fallback is wants_content_aware_classification
-    assert isinstance(classifier.fast.inner, DeferringClassifier)  # the vision-predicate layer
-    assert isinstance(classifier.fast.inner.inner, RuleBasedClassifier)
-
-
-def test_ollama_backend_always_wraps_the_fast_path_so_archive_peeking_actually_runs(tmp_path, monkeypatch):
-    # without this wrapper, RuleBasedClassifier's ".zip -> Code/Archives"
-    # extension rule always wins via HybridClassifier and a peeked archive
-    # listing (e.g. a zip full of photos) never gets a real classification
-    monkeypatch.setattr(cli_module, "_DEFAULT_CACHE_PATH", tmp_path / "classify_cache.jsonl")
-
-    classifier = cli_module._build_classifier(_config(classifier_backend="ollama"))
-
-    assert isinstance(classifier.fast, DeferringClassifier)
-    assert classifier.fast.wants_fallback is wants_content_aware_classification

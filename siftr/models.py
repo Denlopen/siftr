@@ -19,6 +19,9 @@ class FileRecord:
     content_snippet: str | None = None   # short text excerpt, if applicable
     exif: dict | None = None             # image metadata, if applicable
     page_image: bytes | None = None      # rendered first page, for a text-less (scanned) PDF
+    content_sample: str | None = None    # hash of a bounded slice of the real
+        # bytes - what makes two same-named, same-sized, same-mtime files
+        # distinguishable to the caches. See scanner.build_record().
 
 
 @dataclass

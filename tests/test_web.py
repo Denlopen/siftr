@@ -181,7 +181,8 @@ classifier:
     normal = client.post("/api/run").json()
     assert normal["proposals"] == []  # below the 0.6 threshold, hidden by default
 
-    shown = client.post("/api/run", json={"force": True, "show_all": True}).json()
+    # no force needed: the run above proposed nothing, so nothing is pending
+    shown = client.post("/api/run", json={"show_all": True}).json()
     assert len(shown["proposals"]) == 1
     assert shown["proposals"][0]["confidence"] == 0.4
 
@@ -200,7 +201,8 @@ def test_include_rejected_reproposes_a_previously_rejected_file(tmp_path):
     assert without["proposals"] == []
     assert without["skipped_rejected"] == 1
 
-    with_included = client.post("/api/run", json={"force": True, "include_rejected": True}).json()
+    # no force needed: the run above proposed nothing, so nothing is pending
+    with_included = client.post("/api/run", json={"include_rejected": True}).json()
     assert len(with_included["proposals"]) == 1
 
 
@@ -743,3 +745,66 @@ def test_get_requests_never_require_the_client_header(tmp_path):
 
     assert bare_client.get("/api/proposals").status_code == 200
     assert bare_client.get("/api/batches").status_code == 200
+
+
+# --- rescanning after a run that found nothing -------------------------------
+
+
+def test_rescan_after_a_scan_that_found_nothing_is_not_refused(tmp_path):
+    # The regression this exists for: the pending-work guard tested
+    # state.plans, but a scan appends one (empty) Plan per watch dir even
+    # when it proposes nothing. So after any empty scan every later rescan
+    # answered "0 proposal(s) from a previous run haven't been executed
+    # yet" - nothing pending, nothing to protect, and the GUI popped a
+    # discard-confirm dialog on every press of Rescan from then on.
+    watch_dir = tmp_path / "downloads"
+    watch_dir.mkdir()
+    (watch_dir / "notes.txt").write_text("no rule matches a .txt")
+    client = _client_for(tmp_path, _write_config(tmp_path, watch_dir))
+
+    assert client.post("/api/run").json()["proposals"] == []
+
+    second = client.post("/api/run")
+
+    assert second.status_code == 200
+    assert second.json()["proposals"] == []
+
+
+def test_a_pending_proposal_still_refuses_a_second_run(tmp_path):
+    # The guard itself must keep working - it's what stops a rescan from
+    # silently discarding decisions you already made.
+    watch_dir = tmp_path / "downloads"
+    watch_dir.mkdir()
+    (watch_dir / "backup.zip").write_text("archive bytes")
+    client = _client_for(tmp_path, _write_config(tmp_path, watch_dir))
+    assert len(client.post("/api/run").json()["proposals"]) == 1
+
+    assert client.post("/api/run").status_code == 409
+
+
+def test_concurrent_runs_are_serialized_by_the_state_lock(tmp_path):
+    # FastAPI runs a plain `def` endpoint in a threadpool, so two /api/run
+    # calls could both pass the pending-work guard before either stored a
+    # plan, leaving one run's proposals silently overwritten by the other.
+    import threading
+
+    watch_dir = tmp_path / "downloads"
+    watch_dir.mkdir()
+    (watch_dir / "backup.zip").write_text("archive bytes")
+    client = _client_for(tmp_path, _write_config(tmp_path, watch_dir))
+
+    statuses = []
+    barrier = threading.Barrier(2)
+
+    def _run():
+        barrier.wait()
+        statuses.append(client.post("/api/run").status_code)
+
+    threads = [threading.Thread(target=_run) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    # exactly one wins; the other is refused rather than clobbering it
+    assert sorted(statuses) == [200, 409]

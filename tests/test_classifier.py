@@ -5,18 +5,72 @@ import pytest
 
 import siftr.core.classifier as classifier_module
 from siftr.ai.ollama_client import OllamaError
+from siftr.ai.ollama_client import DEFAULT_TIMEOUT_SECONDS
+from siftr.config import Config
 from siftr.core.classifier import (
+    Abstained,
     ClassifierUnavailable,
-    CustomRuleClassifier,
-    DeferringClassifier,
-    HybridClassifier,
-    OllamaClassifier,
-    RuleBasedClassifier,
+    CustomRuleResolver,
+    ExtensionResolver,
+    OllamaResolver,
+    Resolver,
+    RoutingClassifier,
+    Strategy,
     Suggestion,
     wants_content_aware_classification,
     wants_vision_classification,
 )
 from siftr.models import FileRecord
+
+
+def _config(**overrides) -> Config:
+    defaults = dict(
+        watch_dirs=[Path("/watched")], ignore_patterns=[], taxonomy=dict(TAXONOMY), custom_rules=[],
+        confidence_threshold=0.6, classifier_backend="rules", classifier_model="llama3.2",
+        classifier_timeout_seconds=DEFAULT_TIMEOUT_SECONDS, classifier_vision_model=None,
+        classifier_max_concurrency=4, classifier_suggest_filenames_text=False,
+        classifier_suggest_filenames_vision=False, classifier_flag_handwriting=False,
+    )
+    return Config(**{**defaults, **overrides})
+
+
+# Each helper below builds the real RoutingClassifier with exactly one
+# strategy's resolver registered, so a test can exercise that strategy
+# alone. The dispatcher skips any strategy the route names but no resolver
+# provides, which is what makes that isolation possible without faking the
+# route - these still go through route_for() and the real dispatch loop.
+
+
+def _extension_only() -> RoutingClassifier:
+    return RoutingClassifier(_config(), {Strategy.EXTENSION: ExtensionResolver()})
+
+
+def _custom_rules_only(rules: list[tuple[str, str]]) -> RoutingClassifier:
+    return RoutingClassifier(
+        _config(custom_rules=rules), {Strategy.CUSTOM_RULE: CustomRuleResolver(rules)}
+    )
+
+
+def _llm_only(
+    model: str,
+    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+    vision_model: str | None = None,
+    suggest_filenames_text: bool = False,
+    suggest_filenames_vision: bool = False,
+    flag_handwriting: bool = False,
+) -> RoutingClassifier:
+    config = _config(
+        classifier_backend="ollama", classifier_model=model, classifier_vision_model=vision_model,
+        classifier_timeout_seconds=timeout_seconds,
+        classifier_suggest_filenames_text=suggest_filenames_text,
+        classifier_suggest_filenames_vision=suggest_filenames_vision,
+        classifier_flag_handwriting=flag_handwriting,
+    )
+    resolver = OllamaResolver(
+        model, timeout_seconds=timeout_seconds, vision_model=vision_model,
+        suggest_filenames_text=suggest_filenames_text,
+    )
+    return RoutingClassifier(config, {Strategy.TEXT_LLM: resolver, Strategy.VISION_LLM: resolver})
 
 TAXONOMY = {
     "Documents/Invoices": "receipts, invoices, bills",
@@ -39,7 +93,7 @@ def _record(name: str, **overrides) -> FileRecord:
 
 
 def test_archive_extension_matches_with_full_confidence():
-    suggestion = RuleBasedClassifier().classify(_record("backup.zip"), TAXONOMY)
+    suggestion = _extension_only().classify(_record("backup.zip"), TAXONOMY)
 
     assert suggestion.category == "Code/Archives"
     assert suggestion.destination_subpath == "Code/Archives/backup.zip"
@@ -47,19 +101,19 @@ def test_archive_extension_matches_with_full_confidence():
 
 
 def test_installer_extension_matches():
-    suggestion = RuleBasedClassifier().classify(_record("app.dmg"), TAXONOMY)
+    suggestion = _extension_only().classify(_record("app.dmg"), TAXONOMY)
 
     assert suggestion.category == "Installers"
 
 
 def test_plain_photo_goes_to_photos_not_screenshots():
-    suggestion = RuleBasedClassifier().classify(_record("vacation.jpg"), TAXONOMY)
+    suggestion = _extension_only().classify(_record("vacation.jpg"), TAXONOMY)
 
     assert suggestion.category == "Images/Photos"
 
 
 def test_screenshot_filename_overrides_plain_image_rule():
-    suggestion = RuleBasedClassifier().classify(
+    suggestion = _extension_only().classify(
         _record("Screenshot 2026-08-21 at 10.00.00.png"), TAXONOMY
     )
 
@@ -67,14 +121,14 @@ def test_screenshot_filename_overrides_plain_image_rule():
 
 
 def test_ambiguous_extension_is_left_unsorted_at_zero_confidence():
-    suggestion = RuleBasedClassifier().classify(_record("statement.pdf"), TAXONOMY)
+    suggestion = _extension_only().classify(_record("statement.pdf"), TAXONOMY)
 
     assert suggestion.category == "Unsorted"
     assert suggestion.confidence == 0.0
 
 
 def test_unrecognized_extension_is_left_unsorted():
-    suggestion = RuleBasedClassifier().classify(_record("notes.xyz"), TAXONOMY)
+    suggestion = _extension_only().classify(_record("notes.xyz"), TAXONOMY)
 
     assert suggestion.confidence == 0.0
     assert "no rule" in suggestion.reason
@@ -83,7 +137,7 @@ def test_unrecognized_extension_is_left_unsorted():
 def test_matched_category_missing_from_taxonomy_is_unsorted():
     trimmed_taxonomy = {k: v for k, v in TAXONOMY.items() if k != "Code/Archives"}
 
-    suggestion = RuleBasedClassifier().classify(_record("backup.zip"), trimmed_taxonomy)
+    suggestion = _extension_only().classify(_record("backup.zip"), trimmed_taxonomy)
 
     assert suggestion.category == "Unsorted"
     assert suggestion.confidence == 0.0
@@ -94,7 +148,7 @@ def test_matched_category_missing_from_taxonomy_is_unsorted():
 
 
 def test_matching_pattern_wins_with_full_confidence():
-    classifier = CustomRuleClassifier([("*.ics", "Calendar")])
+    classifier = _custom_rules_only([("*.ics", "Calendar")])
 
     suggestion = classifier.classify(_record("event.ics"), {"Calendar": "calendar files"})
 
@@ -105,7 +159,7 @@ def test_matching_pattern_wins_with_full_confidence():
 
 
 def test_no_matching_pattern_is_unsorted_at_zero_confidence():
-    classifier = CustomRuleClassifier([("*.ics", "Calendar")])
+    classifier = _custom_rules_only([("*.ics", "Calendar")])
 
     suggestion = classifier.classify(_record("statement.pdf"), TAXONOMY)
 
@@ -114,7 +168,7 @@ def test_no_matching_pattern_is_unsorted_at_zero_confidence():
 
 
 def test_first_matching_rule_wins_when_more_than_one_matches():
-    classifier = CustomRuleClassifier([("event*.ics", "Work Calendar"), ("*.ics", "Calendar")])
+    classifier = _custom_rules_only([("event*.ics", "Work Calendar"), ("*.ics", "Calendar")])
 
     suggestion = classifier.classify(_record("event_birthday.ics"), {"Work Calendar": "x", "Calendar": "y"})
 
@@ -122,7 +176,7 @@ def test_first_matching_rule_wins_when_more_than_one_matches():
 
 
 def test_custom_rule_matched_category_missing_from_taxonomy_is_unsorted():
-    classifier = CustomRuleClassifier([("*.ics", "Calendar")])
+    classifier = _custom_rules_only([("*.ics", "Calendar")])
 
     suggestion = classifier.classify(_record("event.ics"), TAXONOMY)  # "Calendar" not in TAXONOMY
 
@@ -132,7 +186,7 @@ def test_custom_rule_matched_category_missing_from_taxonomy_is_unsorted():
 
 
 def test_no_rules_configured_is_unsorted():
-    suggestion = CustomRuleClassifier([]).classify(_record("event.ics"), {"Calendar": "calendar files"})
+    suggestion = _custom_rules_only([]).classify(_record("event.ics"), {"Calendar": "calendar files"})
 
     assert suggestion.confidence == 0.0
 
@@ -176,7 +230,7 @@ def test_valid_ollama_response_is_turned_into_a_suggestion(monkeypatch):
         {"category": "Documents/Invoices", "confidence": 0.83, "reason": "looks like a receipt"},
     )
 
-    suggestion = OllamaClassifier("llama3.2").classify(_record("statement.pdf"), TAXONOMY)
+    suggestion = _llm_only("llama3.2").classify(_record("statement.pdf"), TAXONOMY)
 
     assert suggestion.category == "Documents/Invoices"
     assert suggestion.confidence == 0.83
@@ -196,7 +250,7 @@ def test_ollama_cannot_control_the_destination_subpath(monkeypatch):
         },
     )
 
-    suggestion = OllamaClassifier("llama3.2").classify(_record("statement.pdf"), TAXONOMY)
+    suggestion = _llm_only("llama3.2").classify(_record("statement.pdf"), TAXONOMY)
 
     assert suggestion.destination_subpath == "Documents/Invoices/statement.pdf"
 
@@ -204,7 +258,7 @@ def test_ollama_cannot_control_the_destination_subpath(monkeypatch):
 def test_category_outside_the_taxonomy_is_unsorted(monkeypatch):
     _stub_classify_json(monkeypatch, {"category": "Made/Up/Folder", "confidence": 0.9, "reason": "..."})
 
-    suggestion = OllamaClassifier("llama3.2").classify(_record("statement.pdf"), TAXONOMY)
+    suggestion = _llm_only("llama3.2").classify(_record("statement.pdf"), TAXONOMY)
 
     assert suggestion.category == "Unsorted"
     assert suggestion.confidence == 0.0
@@ -214,7 +268,7 @@ def test_category_outside_the_taxonomy_is_unsorted(monkeypatch):
 def test_out_of_range_confidence_is_unsorted(monkeypatch):
     _stub_classify_json(monkeypatch, {"category": "Documents/Invoices", "confidence": 1.5, "reason": "..."})
 
-    suggestion = OllamaClassifier("llama3.2").classify(_record("statement.pdf"), TAXONOMY)
+    suggestion = _llm_only("llama3.2").classify(_record("statement.pdf"), TAXONOMY)
 
     assert suggestion.category == "Unsorted"
     assert suggestion.confidence == 0.0
@@ -223,7 +277,7 @@ def test_out_of_range_confidence_is_unsorted(monkeypatch):
 def test_non_dict_response_is_unsorted(monkeypatch):
     _stub_classify_json(monkeypatch, ["not", "an", "object"])
 
-    suggestion = OllamaClassifier("llama3.2").classify(_record("statement.pdf"), TAXONOMY)
+    suggestion = _llm_only("llama3.2").classify(_record("statement.pdf"), TAXONOMY)
 
     assert suggestion.category == "Unsorted"
     assert suggestion.confidence == 0.0
@@ -232,7 +286,7 @@ def test_non_dict_response_is_unsorted(monkeypatch):
 def test_missing_required_fields_is_unsorted(monkeypatch):
     _stub_classify_json(monkeypatch, {"reason": "no category or confidence at all"})
 
-    suggestion = OllamaClassifier("llama3.2").classify(_record("statement.pdf"), TAXONOMY)
+    suggestion = _llm_only("llama3.2").classify(_record("statement.pdf"), TAXONOMY)
 
     assert suggestion.category == "Unsorted"
     assert suggestion.confidence == 0.0
@@ -241,7 +295,7 @@ def test_missing_required_fields_is_unsorted(monkeypatch):
 def test_ollama_error_is_never_raised_out_of_classify(monkeypatch):
     _stub_classify_json(monkeypatch, OllamaError("ollama is not running"))
 
-    suggestion = OllamaClassifier("llama3.2").classify(_record("statement.pdf"), TAXONOMY)
+    suggestion = _llm_only("llama3.2").classify(_record("statement.pdf"), TAXONOMY)
 
     assert suggestion.category == "Unsorted"
     assert suggestion.confidence == 0.0
@@ -254,7 +308,7 @@ def test_a_non_matching_taxonomy_category_is_not_a_failure(monkeypatch):
     # real technical error - see test_ollama_error_is_never_raised_out_of_classify
     _stub_classify_json(monkeypatch, {"category": "Made/Up/Folder", "confidence": 0.9, "reason": "..."})
 
-    suggestion = OllamaClassifier("llama3.2").classify(_record("statement.pdf"), TAXONOMY)
+    suggestion = _llm_only("llama3.2").classify(_record("statement.pdf"), TAXONOMY)
 
     assert suggestion.failed is False
 
@@ -262,7 +316,7 @@ def test_a_non_matching_taxonomy_category_is_not_a_failure(monkeypatch):
 def test_a_technical_failure_is_retried_once_before_giving_up(monkeypatch):
     calls = _stub_classify_json_sequence(monkeypatch, OllamaError("transient"), OllamaError("still failing"))
 
-    suggestion = OllamaClassifier("llama3.2").classify(_record("statement.pdf"), TAXONOMY)
+    suggestion = _llm_only("llama3.2").classify(_record("statement.pdf"), TAXONOMY)
 
     assert calls["count"] == 2
     assert suggestion.failed is True
@@ -276,7 +330,7 @@ def test_a_transient_failure_that_recovers_on_retry_succeeds(monkeypatch):
         {"category": "Documents/Invoices", "confidence": 0.9, "reason": "recovered on retry"},
     )
 
-    suggestion = OllamaClassifier("llama3.2").classify(_record("statement.pdf"), TAXONOMY)
+    suggestion = _llm_only("llama3.2").classify(_record("statement.pdf"), TAXONOMY)
 
     assert calls["count"] == 2
     assert suggestion.failed is False
@@ -288,7 +342,7 @@ def test_a_transient_failure_that_recovers_on_retry_succeeds(monkeypatch):
 
 
 def test_rule_based_classifier_is_always_ready():
-    RuleBasedClassifier().check_ready()  # must not raise - no external dependency
+    _extension_only().check_ready()  # must not raise - no external dependency
 
 
 def test_ollama_classifier_check_ready_is_silent_when_the_model_is_available(monkeypatch):
@@ -296,7 +350,7 @@ def test_ollama_classifier_check_ready_is_silent_when_the_model_is_available(mon
         classifier_module.ollama_client, "ensure_model_available", lambda model, timeout_seconds=None: None
     )
 
-    OllamaClassifier("llama3.2").check_ready()  # must not raise
+    _llm_only("llama3.2").check_ready()  # must not raise
 
 
 def test_ollama_classifier_check_ready_raises_classifier_unavailable(monkeypatch):
@@ -306,11 +360,11 @@ def test_ollama_classifier_check_ready_raises_classifier_unavailable(monkeypatch
     monkeypatch.setattr(classifier_module.ollama_client, "ensure_model_available", _boom)
 
     with pytest.raises(ClassifierUnavailable, match="llama3.2"):
-        OllamaClassifier("llama3.2").check_ready()
+        _llm_only("llama3.2").check_ready()
 
 
 def test_ollama_classifier_defaults_to_the_standard_timeout():
-    assert OllamaClassifier("llama3.2").timeout_seconds == classifier_module.DEFAULT_TIMEOUT_SECONDS
+    assert OllamaResolver("llama3.2").timeout_seconds == classifier_module.DEFAULT_TIMEOUT_SECONDS
 
 
 def test_ollama_classifier_passes_its_configured_timeout_to_classify_json(monkeypatch):
@@ -322,7 +376,7 @@ def test_ollama_classifier_passes_its_configured_timeout_to_classify_json(monkey
 
     monkeypatch.setattr(classifier_module.ollama_client, "classify_json", _fake)
 
-    OllamaClassifier("llama3.2", timeout_seconds=5).classify(_record("statement.pdf"), TAXONOMY)
+    _llm_only("llama3.2", timeout_seconds=5).classify(_record("statement.pdf"), TAXONOMY)
 
     assert seen_timeouts == [5]
 
@@ -335,7 +389,7 @@ def test_ollama_classifier_passes_its_configured_timeout_to_check_ready(monkeypa
 
     monkeypatch.setattr(classifier_module.ollama_client, "ensure_model_available", _fake)
 
-    OllamaClassifier("llama3.2", timeout_seconds=5).check_ready()
+    _llm_only("llama3.2", timeout_seconds=5).check_ready()
 
     assert seen_timeouts == [5]
 
@@ -360,7 +414,7 @@ def test_scanned_pdf_with_vision_model_configured_uses_the_image_path(monkeypatc
     )
 
     record = _record("receipt.pdf", content_snippet=None, page_image=b"\xff\xd8fakejpeg")
-    suggestion = OllamaClassifier("llama3.2", vision_model="llama3.2-vision").classify(record, TAXONOMY)
+    suggestion = _llm_only("llama3.2", vision_model="llama3.2-vision").classify(record, TAXONOMY)
 
     assert suggestion.category == "Documents/Invoices"
     assert suggestion.confidence == pytest.approx(0.85 * classifier_module._VISION_CONFIDENCE_DISCOUNT)
@@ -373,7 +427,7 @@ def test_scanned_pdf_without_a_configured_vision_model_falls_back_to_text_path(m
     _stub_classify_image(monkeypatch, AssertionError("classify_image should never be called"))
 
     record = _record("receipt.pdf", content_snippet=None, page_image=b"\xff\xd8fakejpeg")
-    suggestion = OllamaClassifier("llama3.2", vision_model=None).classify(record, TAXONOMY)
+    suggestion = _llm_only("llama3.2", vision_model=None).classify(record, TAXONOMY)
 
     assert suggestion.category == "Documents/Invoices"
     assert suggestion.reason == "filename only"
@@ -384,7 +438,7 @@ def test_a_content_snippet_takes_priority_over_page_image(monkeypatch):
     _stub_classify_image(monkeypatch, AssertionError("classify_image should never be called"))
 
     record = _record("invoice.pdf", content_snippet="Invoice #123", page_image=b"\xff\xd8fakejpeg")
-    suggestion = OllamaClassifier("llama3.2", vision_model="llama3.2-vision").classify(record, TAXONOMY)
+    suggestion = _llm_only("llama3.2", vision_model="llama3.2-vision").classify(record, TAXONOMY)
 
     assert suggestion.reason == "text snippet"
 
@@ -393,7 +447,7 @@ def test_vision_path_validates_category_the_same_way_as_the_text_path(monkeypatc
     _stub_classify_image(monkeypatch, {"category": "Made/Up/Folder", "confidence": 0.9, "reason": "..."})
 
     record = _record("receipt.pdf", content_snippet=None, page_image=b"\xff\xd8fakejpeg")
-    suggestion = OllamaClassifier("llama3.2", vision_model="llama3.2-vision").classify(record, TAXONOMY)
+    suggestion = _llm_only("llama3.2", vision_model="llama3.2-vision").classify(record, TAXONOMY)
 
     assert suggestion.category == "Unsorted"
     assert "isn't in your configured taxonomy" in suggestion.reason
@@ -403,7 +457,7 @@ def test_vision_ollama_error_is_never_raised_out_of_classify(monkeypatch):
     _stub_classify_image(monkeypatch, OllamaError("vision model not pulled"))
 
     record = _record("receipt.pdf", content_snippet=None, page_image=b"\xff\xd8fakejpeg")
-    suggestion = OllamaClassifier("llama3.2", vision_model="llama3.2-vision").classify(record, TAXONOMY)
+    suggestion = _llm_only("llama3.2", vision_model="llama3.2-vision").classify(record, TAXONOMY)
 
     assert suggestion.category == "Unsorted"
     assert "vision model not pulled" in suggestion.reason
@@ -418,7 +472,7 @@ def test_check_ready_also_verifies_the_vision_model_when_configured(monkeypatch)
 
     monkeypatch.setattr(classifier_module.ollama_client, "ensure_model_available", _fake)
 
-    OllamaClassifier("llama3.2", vision_model="llama3.2-vision").check_ready()
+    _llm_only("llama3.2", vision_model="llama3.2-vision").check_ready()
 
     assert checked_models == ["llama3.2", "llama3.2-vision"]
 
@@ -431,7 +485,7 @@ def test_check_ready_skips_the_vision_check_when_no_vision_model_is_configured(m
 
     monkeypatch.setattr(classifier_module.ollama_client, "ensure_model_available", _fake)
 
-    OllamaClassifier("llama3.2").check_ready()
+    _llm_only("llama3.2").check_ready()
 
     assert checked_models == ["llama3.2"]
 
@@ -449,7 +503,7 @@ def test_image_file_with_vision_model_always_uses_vision(monkeypatch, tmp_path):
     _stub_classify_json(monkeypatch, AssertionError("text path should never be used for an image file when vision_model is set"))
     _stub_classify_image(monkeypatch, {"category": "Images/Screenshots", "confidence": 0.9, "reason": "the image shows a UI screenshot"})
 
-    suggestion = OllamaClassifier("llama3.2", vision_model="moondream").classify(_image_record(tmp_path), TAXONOMY)
+    suggestion = _llm_only("llama3.2", vision_model="moondream").classify(_image_record(tmp_path), TAXONOMY)
 
     assert suggestion.category == "Images/Screenshots"
     assert suggestion.confidence == pytest.approx(0.9 * classifier_module._VISION_CONFIDENCE_DISCOUNT)
@@ -463,7 +517,7 @@ def test_vision_result_is_used_even_when_it_agrees_with_what_text_would_have_sai
     _stub_classify_json(monkeypatch, AssertionError("text path should never be called for an image file"))
     _stub_classify_image(monkeypatch, {"category": "Images/Photos", "confidence": 1.0, "reason": "a real camera photo"})
 
-    suggestion = OllamaClassifier("llama3.2", vision_model="moondream").classify(_image_record(tmp_path), TAXONOMY)
+    suggestion = _llm_only("llama3.2", vision_model="moondream").classify(_image_record(tmp_path), TAXONOMY)
 
     assert suggestion.category == "Images/Photos"
     assert suggestion.confidence == pytest.approx(1.0 * classifier_module._VISION_CONFIDENCE_DISCOUNT)
@@ -475,7 +529,7 @@ def test_vision_result_is_used_even_when_it_agrees_with_what_text_would_have_sai
 def test_vision_confidence_is_discounted_before_comparison_to_a_threshold(monkeypatch, tmp_path):
     _stub_classify_image(monkeypatch, {"category": "Images/Photos", "confidence": 1.0, "reason": "test"})
 
-    suggestion = OllamaClassifier("llama3.2", vision_model="llava:7b").classify(_image_record(tmp_path), TAXONOMY)
+    suggestion = _llm_only("llama3.2", vision_model="llava:7b").classify(_image_record(tmp_path), TAXONOMY)
 
     assert suggestion.confidence < 1.0
     assert suggestion.confidence == pytest.approx(classifier_module._VISION_CONFIDENCE_DISCOUNT)
@@ -484,7 +538,7 @@ def test_vision_confidence_is_discounted_before_comparison_to_a_threshold(monkey
 def test_text_path_confidence_is_never_discounted(monkeypatch):
     _stub_classify_json(monkeypatch, {"category": "Documents/Invoices", "confidence": 1.0, "reason": "test"})
 
-    suggestion = OllamaClassifier("llama3.2").classify(_record("statement.pdf"), TAXONOMY)
+    suggestion = _llm_only("llama3.2").classify(_record("statement.pdf"), TAXONOMY)
 
     assert suggestion.confidence == 1.0  # the text path never goes through _discount_vision_confidence
 
@@ -493,7 +547,7 @@ def test_a_failed_or_unmatched_vision_result_is_not_discounted_below_zero(monkey
     _stub_classify_image(monkeypatch, {"category": "Made/Up/Folder", "confidence": 0.9, "reason": "..."})
 
     record = _record("receipt.pdf", content_snippet=None, page_image=b"\xff\xd8fakejpeg")
-    suggestion = OllamaClassifier("llama3.2", vision_model="llama3.2-vision").classify(record, TAXONOMY)
+    suggestion = _llm_only("llama3.2", vision_model="llama3.2-vision").classify(record, TAXONOMY)
 
     assert suggestion.confidence == 0.0  # already 0.0 from the taxonomy-membership check - discounting a 0 stays 0
 
@@ -508,7 +562,7 @@ def test_handwriting_review_confidence_is_not_discounted(monkeypatch, tmp_path):
     )
 
     record = _image_record(tmp_path, name="note.jpg")
-    suggestion = OllamaClassifier("llama3.2", vision_model="llava:7b", flag_handwriting=True).classify(record, TAXONOMY)
+    suggestion = _llm_only("llama3.2", vision_model="llava:7b", flag_handwriting=True).classify(record, TAXONOMY)
 
     assert suggestion.confidence == 1.0
 
@@ -516,7 +570,7 @@ def test_handwriting_review_confidence_is_not_discounted(monkeypatch, tmp_path):
 def test_image_file_without_a_vision_model_uses_the_text_path(monkeypatch, tmp_path):
     _stub_classify_json(monkeypatch, {"category": "Images/Photos", "confidence": 0.8, "reason": "filename guess"})
 
-    suggestion = OllamaClassifier("llama3.2", vision_model=None).classify(_image_record(tmp_path), TAXONOMY)
+    suggestion = _llm_only("llama3.2", vision_model=None).classify(_image_record(tmp_path), TAXONOMY)
 
     assert suggestion.reason == "filename guess"
 
@@ -528,258 +582,28 @@ def test_non_image_file_with_vision_model_still_uses_the_text_path(monkeypatch):
     _stub_classify_json(monkeypatch, {"category": "Documents/Invoices", "confidence": 0.8, "reason": "text guess"})
     _stub_classify_image(monkeypatch, AssertionError("vision should never be called for a non-image extension"))
 
-    suggestion = OllamaClassifier("llama3.2", vision_model="moondream").classify(record, TAXONOMY)
+    suggestion = _llm_only("llama3.2", vision_model="moondream").classify(record, TAXONOMY)
 
     assert suggestion.reason == "text guess"
 
 
-def test_image_file_that_cannot_be_read_falls_back_to_the_text_path(monkeypatch):
+def test_image_file_that_cannot_be_read_is_reported_as_a_failure(monkeypatch):
+    # Deliberate change from the old behaviour, which silently downgraded
+    # to a filename-only text guess. The route already committed to reading
+    # this file's pixels, and scanner.build_record read its opening bytes
+    # moments earlier to fingerprint it - so unreadable *now* means it
+    # vanished since the scan. Saying so puts it in plan.failures to be
+    # retried next run, instead of quietly producing a weaker answer and
+    # caching it under a key that claims the pixels were read.
     record = _record("ghost.jpg")  # path under /watched - doesn't exist on disk
-    _stub_classify_json(monkeypatch, {"category": "Images/Photos", "confidence": 0.8, "reason": "text fallback"})
+    _stub_classify_json(monkeypatch, AssertionError("must not silently fall back to the text path"))
     _stub_classify_image(monkeypatch, AssertionError("vision should never be called if the file can't be read"))
 
-    suggestion = OllamaClassifier("llama3.2", vision_model="moondream").classify(record, TAXONOMY)
-
-    assert suggestion.reason == "text fallback"
-
-
-# --- HybridClassifier (fast classifier first, fallback only on a miss) ----
-
-
-class _FixedClassifier:
-    """A stand-in Classifier that always returns the same Suggestion, and
-    fails the test if classify() is called when it shouldn't be."""
-
-    def __init__(self, suggestion: Suggestion | None = None, should_not_be_called: bool = False):
-        self.suggestion = suggestion
-        self.should_not_be_called = should_not_be_called
-        self.calls = 0
-        self.ready_checked = False
-
-    def classify(self, record, taxonomy):
-        self.calls += 1
-        if self.should_not_be_called:
-            raise AssertionError("this classifier should never have been called")
-        return self.suggestion
-
-    def check_ready(self):
-        self.ready_checked = True
-
-
-def test_confident_fast_result_skips_the_fallback():
-    fast = _FixedClassifier(Suggestion(category="Code/Archives", destination_subpath="Code/Archives/x.zip", confidence=1.0, reason="rule matched"))
-    fallback = _FixedClassifier(should_not_be_called=True)
-
-    suggestion = HybridClassifier(fast, fallback).classify(_record("x.zip"), TAXONOMY)
-
-    assert suggestion.category == "Code/Archives"
-    assert fallback.calls == 0
-
-
-def test_zero_confidence_fast_result_falls_through_to_the_fallback():
-    fast = _FixedClassifier(Suggestion(category="Unsorted", destination_subpath="", confidence=0.0, reason="no rule"))
-    fallback = _FixedClassifier(Suggestion(category="Documents/Invoices", destination_subpath="Documents/Invoices/x.pdf", confidence=0.9, reason="llm answer"))
-
-    suggestion = HybridClassifier(fast, fallback).classify(_record("x.pdf"), TAXONOMY)
-
-    assert suggestion.reason == "llm answer"
-    assert fallback.calls == 1
-
-
-def test_check_ready_checks_both_the_fast_and_fallback_classifiers():
-    fast = _FixedClassifier()
-    fallback = _FixedClassifier()
-
-    HybridClassifier(fast, fallback).check_ready()
-
-    assert fast.ready_checked is True
-    assert fallback.ready_checked is True
-
-
-def test_real_rule_based_classifier_as_the_fast_path(monkeypatch):
-    # an unambiguous extension never reaches the fallback at all
-    fallback = _FixedClassifier(should_not_be_called=True)
-
-    suggestion = HybridClassifier(RuleBasedClassifier(), fallback).classify(_record("backup.zip"), TAXONOMY)
-
-    assert suggestion.category == "Code/Archives"
-    assert fallback.calls == 0
-
-
-def test_real_rule_based_classifier_falls_through_for_an_ambiguous_extension():
-    # .pdf has no rule - RuleBasedClassifier itself returns confidence 0.0
-    fallback = _FixedClassifier(Suggestion(category="Documents/Invoices", destination_subpath="Documents/Invoices/x.pdf", confidence=0.9, reason="llm answer"))
-
-    suggestion = HybridClassifier(RuleBasedClassifier(), fallback).classify(_record("statement.pdf"), TAXONOMY)
-
-    assert suggestion.reason == "llm answer"
-    assert fallback.calls == 1
-
-
-# --- DeferringClassifier: vision predicate (so vision actually gets a chance to run) --
-
-
-def _vision_predicate(vision_model):
-    return lambda record: wants_vision_classification(record, vision_model)
-
-
-def test_defers_to_the_fallback_for_a_record_that_wants_vision():
-    # this is the whole point: without DeferringClassifier in front of it,
-    # RuleBasedClassifier would confidently claim any .jpg on its own
-    # (extension -> Images/Photos, confidence 1.0), and the fallback -
-    # where the vision model actually lives - would never even be asked
-    fast = _FixedClassifier(Suggestion(category="Images/Photos", destination_subpath="Images/Photos/x.jpg", confidence=1.0, reason="rule matched"))
-    fallback = _FixedClassifier(Suggestion(category="Images/Photos", destination_subpath="Images/Photos/x.jpg", confidence=0.9, reason="vision answer"))
-
-    deferring = DeferringClassifier(fast, _vision_predicate("llava:7b"))
-    suggestion = HybridClassifier(deferring, fallback).classify(_record("photo.jpg"), TAXONOMY)
-
-    assert suggestion.reason == "vision answer"
-    assert fast.calls == 0
-
-
-def test_does_not_defer_for_a_record_that_would_not_use_vision():
-    # a .zip is never vision-eligible - the fast rule-based answer should
-    # still win exactly as it did before this wrapper existed
-    fast = _FixedClassifier(Suggestion(category="Code/Archives", destination_subpath="Code/Archives/x.zip", confidence=1.0, reason="rule matched"))
-    fallback = _FixedClassifier(should_not_be_called=True)
-
-    deferring = DeferringClassifier(fast, _vision_predicate("llava:7b"))
-    suggestion = HybridClassifier(deferring, fallback).classify(_record("x.zip"), TAXONOMY)
-
-    assert suggestion.reason == "rule matched"
-
-
-def test_does_not_defer_when_no_vision_model_is_configured():
-    fast = _FixedClassifier(Suggestion(category="Images/Photos", destination_subpath="Images/Photos/x.jpg", confidence=1.0, reason="rule matched"))
-    fallback = _FixedClassifier(should_not_be_called=True)
-
-    deferring = DeferringClassifier(fast, _vision_predicate(None))
-    suggestion = HybridClassifier(deferring, fallback).classify(_record("photo.jpg"), TAXONOMY)
-
-    assert suggestion.reason == "rule matched"
-
-
-def test_check_ready_delegates_through_deferring_classifier():
-    fast = _FixedClassifier()
-
-    DeferringClassifier(fast, _vision_predicate("llava:7b")).check_ready()
-
-    assert fast.ready_checked is True
-
-
-def test_real_rule_based_classifier_wrapped_in_vision_deferring_still_handles_non_image_files():
-    # end-to-end with the real RuleBasedClassifier, not just the test double
-    fallback = _FixedClassifier(should_not_be_called=True)
-
-    deferring = DeferringClassifier(RuleBasedClassifier(), _vision_predicate("llava:7b"))
-    suggestion = HybridClassifier(deferring, fallback).classify(_record("backup.zip"), TAXONOMY)
-
-    assert suggestion.category == "Code/Archives"
-
-
-def test_real_rule_based_classifier_wrapped_in_vision_deferring_defers_a_real_image_file():
-    fallback = _FixedClassifier(Suggestion(category="Images/Photos", destination_subpath="Images/Photos/x.jpg", confidence=0.9, reason="vision answer"))
-
-    deferring = DeferringClassifier(RuleBasedClassifier(), _vision_predicate("llava:7b"))
-    suggestion = HybridClassifier(deferring, fallback).classify(_record("photo.jpg"), TAXONOMY)
-
-    assert suggestion.reason == "vision answer"
-
-
-# --- wants_content_aware_classification / DeferringClassifier: archive predicate --
-
-
-def test_wants_content_aware_classification_true_for_a_peeked_zip():
-    record = _record("archive.zip", content_snippet="Archive contains 3 files: 3 .jpg. Sample names: a.jpg, b.jpg, c.jpg")
-
-    assert classifier_module.wants_content_aware_classification(record) is True
-
-
-def test_wants_content_aware_classification_false_without_a_peeked_snippet():
-    # e.g. a corrupted zip, or a .rar/.7z that was never peeked at all
-    assert classifier_module.wants_content_aware_classification(_record("archive.zip")) is False
-    assert classifier_module.wants_content_aware_classification(_record("archive.rar", content_snippet="anything")) is False
-
-
-def test_wants_content_aware_classification_false_for_non_archive_extensions():
-    record = _record("statement.pdf", content_snippet="Invoice #123")
-
-    assert classifier_module.wants_content_aware_classification(record) is False
-
-
-def test_archive_content_deferring_classifier_defers_a_peeked_archive():
-    fast = _FixedClassifier(should_not_be_called=True)
-    fallback = _FixedClassifier(Suggestion(category="Images/Photos", destination_subpath="Images/Photos/x.zip", confidence=0.9, reason="content-aware answer"))
-    record = _record("photos.zip", content_snippet="Archive contains 3 files: 3 .jpg. Sample names: a.jpg, b.jpg, c.jpg")
-
-    deferring = DeferringClassifier(fast, wants_content_aware_classification)
-    suggestion = HybridClassifier(deferring, fallback).classify(record, TAXONOMY)
-
-    assert suggestion.reason == "content-aware answer"
-    assert fast.calls == 0
-
-
-def test_archive_content_deferring_classifier_does_not_defer_without_a_snippet():
-    fast = _FixedClassifier(Suggestion(category="Code/Archives", destination_subpath="Code/Archives/x.zip", confidence=1.0, reason="rule matched"))
-    fallback = _FixedClassifier(should_not_be_called=True)
-
-    deferring = DeferringClassifier(fast, wants_content_aware_classification)
-    suggestion = HybridClassifier(deferring, fallback).classify(_record("archive.zip"), TAXONOMY)
-
-    assert suggestion.reason == "rule matched"
-
-
-def test_archive_content_deferring_classifier_never_defers_non_archives():
-    fast = _FixedClassifier(Suggestion(category="Documents/Invoices", destination_subpath="Documents/Invoices/x.pdf", confidence=0.9, reason="rule matched"))
-    fallback = _FixedClassifier(should_not_be_called=True)
-    record = _record("statement.pdf", content_snippet="Invoice #123")
-
-    deferring = DeferringClassifier(fast, wants_content_aware_classification)
-    suggestion = HybridClassifier(deferring, fallback).classify(record, TAXONOMY)
-
-    assert suggestion.reason == "rule matched"
-
-
-def test_archive_content_deferring_classifier_passes_disambiguation_through():
-    inner = _FixedDisambiguator(("Draft", "Final"))
-
-    result = DeferringClassifier(inner, wants_content_aware_classification).disambiguate_filenames(_record("a.zip"), _record("b.zip"))
-
-    assert result == ("Draft", "Final")
-
-
-def test_real_rule_based_classifier_wrapped_in_archive_deferring_still_handles_non_archives():
-    fallback = _FixedClassifier(should_not_be_called=True)
-
-    deferring = DeferringClassifier(RuleBasedClassifier(), wants_content_aware_classification)
-    suggestion = HybridClassifier(deferring, fallback).classify(_record("app.dmg"), TAXONOMY)
-
-    assert suggestion.category == "Installers"
-
-
-def test_real_rule_based_classifier_wrapped_in_archive_deferring_defers_a_peeked_zip():
-    fallback = _FixedClassifier(Suggestion(category="Images/Photos", destination_subpath="Images/Photos/x.zip", confidence=0.9, reason="content-aware answer"))
-    record = _record("photos.zip", content_snippet="Archive contains 3 files: 3 .jpg. Sample names: a.jpg, b.jpg, c.jpg")
-
-    deferring = DeferringClassifier(RuleBasedClassifier(), wants_content_aware_classification)
-    suggestion = HybridClassifier(deferring, fallback).classify(record, TAXONOMY)
-
-    assert suggestion.reason == "content-aware answer"
-
-
-def test_rar_is_never_deferred_even_with_a_snippet():
-    # can't happen in practice (extractor.py never peeks .rar), but the
-    # predicate itself should still be extension-strict, not just
-    # "any archive-like file with a snippet somehow attached"
-    fast = _FixedClassifier(Suggestion(category="Code/Archives", destination_subpath="Code/Archives/x.rar", confidence=1.0, reason="rule matched"))
-    fallback = _FixedClassifier(should_not_be_called=True)
-    record = _record("archive.rar", content_snippet="Archive contains 3 files: 3 .jpg. Sample names: a.jpg, b.jpg, c.jpg")
-
-    deferring = DeferringClassifier(fast, wants_content_aware_classification)
-    suggestion = HybridClassifier(deferring, fallback).classify(record, TAXONOMY)
-
-    assert suggestion.reason == "rule matched"
+    suggestion = _llm_only("llama3.2", vision_model="moondream").classify(record, TAXONOMY)
+
+    assert suggestion.failed is True
+    assert "could not read" in suggestion.reason
+    assert suggestion.confidence == 0.0
 
 
 # --- suggest_filenames (opt-in, excludes source code, always sanitized) ---
@@ -807,7 +631,7 @@ def test_disabled_by_default_never_asks_for_or_uses_a_suggested_filename(monkeyp
 
     monkeypatch.setattr(classifier_module.ollama_client, "classify_json", _fake)
 
-    suggestion = OllamaClassifier("llama3.2").classify(_record("statement.pdf"), TAXONOMY)
+    suggestion = _llm_only("llama3.2").classify(_record("statement.pdf"), TAXONOMY)
 
     assert "suggested_filename" not in seen_prompts[0]
     assert suggestion.suggested_filename is None
@@ -823,7 +647,7 @@ def test_enabled_for_an_eligible_file_uses_the_suggested_filename(monkeypatch):
 
     monkeypatch.setattr(classifier_module.ollama_client, "classify_json", _fake)
 
-    suggestion = OllamaClassifier("llama3.2", suggest_filenames_text=True).classify(_record("statement.pdf"), TAXONOMY)
+    suggestion = _llm_only("llama3.2", suggest_filenames_text=True).classify(_record("statement.pdf"), TAXONOMY)
 
     assert "suggested_filename" in seen_prompts[0]
     assert suggestion.suggested_filename == "Acme Invoice 4471"
@@ -840,7 +664,7 @@ def test_enabled_but_source_code_never_gets_asked_or_renamed(monkeypatch):
 
     monkeypatch.setattr(classifier_module.ollama_client, "classify_json", _fake)
 
-    suggestion = OllamaClassifier("llama3.2", suggest_filenames_text=True).classify(_record("Course.java"), TAXONOMY)
+    suggestion = _llm_only("llama3.2", suggest_filenames_text=True).classify(_record("Course.java"), TAXONOMY)
 
     assert "suggested_filename" not in seen_prompts[0]
     assert suggestion.suggested_filename is None
@@ -850,7 +674,7 @@ def test_enabled_but_source_code_never_gets_asked_or_renamed(monkeypatch):
 def test_model_declining_to_suggest_a_name_keeps_the_original(monkeypatch):
     _stub_classify_json(monkeypatch, {"category": "Documents/Invoices", "confidence": 0.9, "reason": "test", "suggested_filename": None})
 
-    suggestion = OllamaClassifier("llama3.2", suggest_filenames_text=True).classify(_record("statement.pdf"), TAXONOMY)
+    suggestion = _llm_only("llama3.2", suggest_filenames_text=True).classify(_record("statement.pdf"), TAXONOMY)
 
     assert suggestion.suggested_filename is None
     assert suggestion.destination_subpath == "Documents/Invoices/statement.pdf"
@@ -859,7 +683,7 @@ def test_model_declining_to_suggest_a_name_keeps_the_original(monkeypatch):
 def test_a_suggested_filename_with_a_path_separator_is_rejected(monkeypatch):
     _stub_classify_json(monkeypatch, {"category": "Documents/Invoices", "confidence": 0.9, "reason": "test", "suggested_filename": "../../etc/passwd"})
 
-    suggestion = OllamaClassifier("llama3.2", suggest_filenames_text=True).classify(_record("statement.pdf"), TAXONOMY)
+    suggestion = _llm_only("llama3.2", suggest_filenames_text=True).classify(_record("statement.pdf"), TAXONOMY)
 
     assert suggestion.suggested_filename is None
     assert suggestion.destination_subpath == "Documents/Invoices/statement.pdf"
@@ -871,7 +695,7 @@ def test_a_suggestion_that_just_decorates_the_original_hash_is_rejected(monkeypa
     # label but kept the meaningless original ID intact
     _stub_classify_json(monkeypatch, {"category": "Images/Photos", "confidence": 0.8, "reason": "test", "suggested_filename": "Personal_Document_1752159791583"})
 
-    suggestion = OllamaClassifier("llama3.2", suggest_filenames_text=True).classify(_record("1752159791583.jpg"), TAXONOMY)
+    suggestion = _llm_only("llama3.2", suggest_filenames_text=True).classify(_record("1752159791583.jpg"), TAXONOMY)
 
     assert suggestion.suggested_filename is None
     assert suggestion.destination_subpath == "Images/Photos/1752159791583.jpg"
@@ -884,7 +708,7 @@ def test_reuse_is_still_caught_when_the_model_drops_a_separator(monkeypatch):
     # the same embedded timestamp/ID, not an actual new name
     _stub_classify_json(monkeypatch, {"category": "Images/Photos", "confidence": 0.9, "reason": "test", "suggested_filename": "Math Problem - 20260525_035904"})
 
-    suggestion = OllamaClassifier("llama3.2", suggest_filenames_text=True).classify(_record("_20260525_035904.JPG"), TAXONOMY)
+    suggestion = _llm_only("llama3.2", suggest_filenames_text=True).classify(_record("_20260525_035904.JPG"), TAXONOMY)
 
     assert suggestion.suggested_filename is None
 
@@ -895,7 +719,7 @@ def test_a_genuinely_new_name_that_happens_to_share_a_short_original_stem_is_acc
     # a lazy rename
     _stub_classify_json(monkeypatch, {"category": "Documents/Invoices", "confidence": 0.9, "reason": "test", "suggested_filename": "Insurance Case Review 34"})
 
-    suggestion = OllamaClassifier("llama3.2", suggest_filenames_text=True).classify(_record("34.pdf"), TAXONOMY)
+    suggestion = _llm_only("llama3.2", suggest_filenames_text=True).classify(_record("34.pdf"), TAXONOMY)
 
     assert suggestion.suggested_filename == "Insurance Case Review 34"
 
@@ -903,7 +727,7 @@ def test_a_genuinely_new_name_that_happens_to_share_a_short_original_stem_is_acc
 def test_an_empty_suggested_filename_is_rejected(monkeypatch):
     _stub_classify_json(monkeypatch, {"category": "Documents/Invoices", "confidence": 0.9, "reason": "test", "suggested_filename": "   "})
 
-    suggestion = OllamaClassifier("llama3.2", suggest_filenames_text=True).classify(_record("statement.pdf"), TAXONOMY)
+    suggestion = _llm_only("llama3.2", suggest_filenames_text=True).classify(_record("statement.pdf"), TAXONOMY)
 
     assert suggestion.suggested_filename is None
 
@@ -911,7 +735,7 @@ def test_an_empty_suggested_filename_is_rejected(monkeypatch):
 def test_an_overly_long_suggested_filename_is_rejected(monkeypatch):
     _stub_classify_json(monkeypatch, {"category": "Documents/Invoices", "confidence": 0.9, "reason": "test", "suggested_filename": "x" * 200})
 
-    suggestion = OllamaClassifier("llama3.2", suggest_filenames_text=True).classify(_record("statement.pdf"), TAXONOMY)
+    suggestion = _llm_only("llama3.2", suggest_filenames_text=True).classify(_record("statement.pdf"), TAXONOMY)
 
     assert suggestion.suggested_filename is None
 
@@ -920,7 +744,7 @@ def test_vision_path_also_respects_suggest_filenames_vision(monkeypatch, tmp_pat
     _stub_classify_image(monkeypatch, {"category": "Images/Photos", "confidence": 0.9, "reason": "test", "suggested_filename": "Beach Sunset"})
 
     record = _image_record(tmp_path)
-    suggestion = OllamaClassifier("llama3.2", vision_model="llava:7b", suggest_filenames_vision=True).classify(record, TAXONOMY)
+    suggestion = _llm_only("llama3.2", vision_model="llava:7b", suggest_filenames_vision=True).classify(record, TAXONOMY)
 
     assert suggestion.suggested_filename == "Beach Sunset"
     assert suggestion.destination_subpath == "Images/Photos/Beach Sunset.jpg"
@@ -932,7 +756,7 @@ def test_vision_path_ignores_suggest_filenames_text(monkeypatch, tmp_path):
     _stub_classify_image(monkeypatch, {"category": "Images/Photos", "confidence": 0.9, "reason": "test", "suggested_filename": "Beach Sunset"})
 
     record = _image_record(tmp_path)
-    suggestion = OllamaClassifier("llama3.2", vision_model="llava:7b", suggest_filenames_text=True).classify(record, TAXONOMY)
+    suggestion = _llm_only("llama3.2", vision_model="llava:7b", suggest_filenames_text=True).classify(record, TAXONOMY)
 
     assert suggestion.suggested_filename is None
 
@@ -947,7 +771,7 @@ def test_text_path_ignores_suggest_filenames_vision(monkeypatch):
 
     monkeypatch.setattr(classifier_module.ollama_client, "classify_json", _fake)
 
-    suggestion = OllamaClassifier("llama3.2", suggest_filenames_vision=True).classify(_record("statement.pdf"), TAXONOMY)
+    suggestion = _llm_only("llama3.2", suggest_filenames_vision=True).classify(_record("statement.pdf"), TAXONOMY)
 
     assert "suggested_filename" not in seen_prompts[0]
     assert suggestion.suggested_filename is None
@@ -965,7 +789,7 @@ def test_handwriting_not_requested_by_default(monkeypatch, tmp_path):
 
     monkeypatch.setattr(classifier_module.ollama_client, "classify_image", _fake)
 
-    suggestion = OllamaClassifier("llama3.2", vision_model="llava:7b").classify(_image_record(tmp_path), TAXONOMY)
+    suggestion = _llm_only("llama3.2", vision_model="llava:7b").classify(_image_record(tmp_path), TAXONOMY)
 
     assert "contains_handwriting" not in seen_prompts[0]
     # even though the model volunteered a handwriting flag anyway, it must be ignored
@@ -979,7 +803,7 @@ def test_handwriting_flag_routes_to_the_review_folder_instead_of_the_normal_cate
     )
 
     record = _image_record(tmp_path, name="note.jpg")
-    suggestion = OllamaClassifier("llama3.2", vision_model="llava:7b", flag_handwriting=True).classify(record, TAXONOMY)
+    suggestion = _llm_only("llama3.2", vision_model="llava:7b", flag_handwriting=True).classify(record, TAXONOMY)
 
     assert suggestion.category == "Needs Review/Handwriting"
     assert suggestion.destination_subpath == "Needs Review/Handwriting/note.jpg"
@@ -993,7 +817,7 @@ def test_handwriting_flag_enabled_but_not_detected_uses_the_normal_category(monk
         {"category": "Images/Photos", "confidence": 0.9, "reason": "a printed photo", "contains_handwriting": False},
     )
 
-    suggestion = OllamaClassifier("llama3.2", vision_model="llava:7b", flag_handwriting=True).classify(
+    suggestion = _llm_only("llama3.2", vision_model="llava:7b", flag_handwriting=True).classify(
         _image_record(tmp_path), TAXONOMY
     )
 
@@ -1015,7 +839,7 @@ def test_handwriting_flag_overrides_even_a_requested_rename(monkeypatch, tmp_pat
     )
 
     record = _image_record(tmp_path, name="note.jpg")
-    suggestion = OllamaClassifier(
+    suggestion = _llm_only(
         "llama3.2", vision_model="llava:7b", suggest_filenames_vision=True, flag_handwriting=True
     ).classify(record, TAXONOMY)
 
@@ -1029,7 +853,7 @@ def test_non_boolean_contains_handwriting_is_treated_as_false(monkeypatch, tmp_p
         {"category": "Images/Photos", "confidence": 0.9, "reason": "test", "contains_handwriting": "yes"},
     )
 
-    suggestion = OllamaClassifier("llama3.2", vision_model="llava:7b", flag_handwriting=True).classify(
+    suggestion = _llm_only("llama3.2", vision_model="llava:7b", flag_handwriting=True).classify(
         _image_record(tmp_path), TAXONOMY
     )
 
@@ -1047,7 +871,7 @@ def test_text_path_never_asks_about_or_acts_on_handwriting(monkeypatch):
 
     monkeypatch.setattr(classifier_module.ollama_client, "classify_json", _fake)
 
-    suggestion = OllamaClassifier("llama3.2", flag_handwriting=True).classify(_record("statement.pdf"), TAXONOMY)
+    suggestion = _llm_only("llama3.2", flag_handwriting=True).classify(_record("statement.pdf"), TAXONOMY)
 
     assert "contains_handwriting" not in seen_prompts[0]
     assert suggestion.category == "Documents/Invoices"
@@ -1066,7 +890,7 @@ def _stub_classify_json_disambiguation(monkeypatch, result):
 
 
 def test_disambiguate_filenames_is_a_noop_by_default():
-    name_a, name_b = OllamaClassifier("llama3.2").disambiguate_filenames(
+    name_a, name_b = _llm_only("llama3.2").disambiguate_filenames(
         _record("a.pdf", content_snippet="A" * 300), _record("b.pdf", content_snippet="B" * 300)
     )
 
@@ -1079,7 +903,7 @@ def test_disambiguate_filenames_returns_both_names_when_enabled(monkeypatch):
         {"filename_a": "Project Draft Report", "filename_b": "Project Final Report", "reason": "test"},
     )
 
-    name_a, name_b = OllamaClassifier("llama3.2", suggest_filenames_text=True).disambiguate_filenames(
+    name_a, name_b = _llm_only("llama3.2", suggest_filenames_text=True).disambiguate_filenames(
         _record("a.pdf", content_snippet="A" * 300), _record("b.pdf", content_snippet="B" * 300)
     )
 
@@ -1091,7 +915,7 @@ def test_disambiguate_filenames_requires_suggest_filenames_text(monkeypatch):
         monkeypatch, {"filename_a": "A", "filename_b": "B", "reason": "test"}
     )
 
-    name_a, name_b = OllamaClassifier("llama3.2", suggest_filenames_text=False).disambiguate_filenames(
+    name_a, name_b = _llm_only("llama3.2", suggest_filenames_text=False).disambiguate_filenames(
         _record("a.pdf", content_snippet="A" * 300), _record("b.pdf", content_snippet="B" * 300)
     )
 
@@ -1103,7 +927,7 @@ def test_disambiguate_filenames_never_fires_for_source_code(monkeypatch):
         monkeypatch, {"filename_a": "A", "filename_b": "B", "reason": "test"}
     )
 
-    name_a, name_b = OllamaClassifier("llama3.2", suggest_filenames_text=True).disambiguate_filenames(
+    name_a, name_b = _llm_only("llama3.2", suggest_filenames_text=True).disambiguate_filenames(
         _record("a.py", content_snippet="A" * 300), _record("b.pdf", content_snippet="B" * 300)
     )
 
@@ -1115,7 +939,7 @@ def test_disambiguate_filenames_requires_content_on_both_sides(monkeypatch):
         monkeypatch, {"filename_a": "A", "filename_b": "B", "reason": "test"}
     )
 
-    name_a, name_b = OllamaClassifier("llama3.2", suggest_filenames_text=True).disambiguate_filenames(
+    name_a, name_b = _llm_only("llama3.2", suggest_filenames_text=True).disambiguate_filenames(
         _record("a.pdf", content_snippet=None), _record("b.pdf", content_snippet="B" * 300)
     )
 
@@ -1125,7 +949,7 @@ def test_disambiguate_filenames_requires_content_on_both_sides(monkeypatch):
 def test_disambiguate_filenames_degrades_to_noop_on_ollama_error(monkeypatch):
     _stub_classify_json_disambiguation(monkeypatch, OllamaError("ollama unreachable"))
 
-    name_a, name_b = OllamaClassifier("llama3.2", suggest_filenames_text=True).disambiguate_filenames(
+    name_a, name_b = _llm_only("llama3.2", suggest_filenames_text=True).disambiguate_filenames(
         _record("a.pdf", content_snippet="A" * 300), _record("b.pdf", content_snippet="B" * 300)
     )
 
@@ -1140,7 +964,7 @@ def test_disambiguate_filenames_sanitizes_each_name_independently(monkeypatch):
         monkeypatch, {"filename_a": "../../etc/passwd", "filename_b": "Project Final Report", "reason": "test"}
     )
 
-    name_a, name_b = OllamaClassifier("llama3.2", suggest_filenames_text=True).disambiguate_filenames(
+    name_a, name_b = _llm_only("llama3.2", suggest_filenames_text=True).disambiguate_filenames(
         _record("a.pdf", content_snippet="A" * 300), _record("b.pdf", content_snippet="B" * 300)
     )
 
@@ -1148,48 +972,199 @@ def test_disambiguate_filenames_sanitizes_each_name_independently(monkeypatch):
     assert name_b == "Project Final Report"
 
 
-def test_hybrid_classifier_reaches_the_llm_backed_disambiguation():
-    # the same class of bug fixed for vision: without a passthrough,
-    # RuleBasedClassifier's inherited no-op would always win and the real
-    # answer underneath would never be reached
-    fast = RuleBasedClassifier()
-    fallback = _FixedDisambiguator(("Draft", "Final"))
-
-    result = HybridClassifier(fast, fallback).disambiguate_filenames(
-        _record("a.pdf"), _record("b.pdf")
+def test_the_dispatcher_reaches_a_resolver_that_has_an_opinion():
+    # the same class of bug fixed for vision: a resolver with no opinion
+    # must not shadow one that has a real answer underneath
+    silent = ExtensionResolver()
+    opinionated = _FixedDisambiguator(("Draft", "Final"))
+    dispatcher = RoutingClassifier(
+        _config(), {Strategy.EXTENSION: silent, Strategy.TEXT_LLM: opinionated}
     )
+
+    result = dispatcher.disambiguate_filenames(_record("a.pdf"), _record("b.pdf"))
 
     assert result == ("Draft", "Final")
 
 
-def test_caching_classifier_passes_disambiguation_through_to_the_inner_classifier(tmp_path):
-    from siftr.storage.cache import CachingClassifier, ClassificationCache
+def test_caching_resolver_passes_disambiguation_through_to_the_inner_resolver(tmp_path):
+    from siftr.storage.cache import CachingResolver, ClassificationCache
 
     inner = _FixedDisambiguator(("Draft", "Final"))
     cache = ClassificationCache(tmp_path / "cache.jsonl")
-    caching = CachingClassifier(inner, cache, "llama3.2")
+    caching = CachingResolver(inner, cache, "llama3.2")
 
     result = caching.disambiguate_filenames(_record("a.pdf"), _record("b.pdf"))
 
     assert result == ("Draft", "Final")
 
 
-def test_deferring_classifier_passes_disambiguation_through():
-    inner = _FixedDisambiguator(("Draft", "Final"))
+def test_the_dispatcher_returns_no_opinion_when_no_resolver_has_one():
+    dispatcher = RoutingClassifier(_config(), {Strategy.EXTENSION: ExtensionResolver()})
 
-    result = DeferringClassifier(inner, _vision_predicate("llava:7b")).disambiguate_filenames(
-        _record("a.pdf"), _record("b.pdf")
-    )
-
-    assert result == ("Draft", "Final")
+    assert dispatcher.disambiguate_filenames(_record("a.pdf"), _record("b.pdf")) == (None, None)
 
 
-class _FixedDisambiguator(RuleBasedClassifier):
-    """A stand-in Classifier whose disambiguate_filenames always returns a
-    fixed pair, so wrapper passthroughs can be tested without a real model."""
+class _FixedDisambiguator(ExtensionResolver):
+    """A stand-in Resolver whose disambiguate_filenames always returns a
+    fixed pair, so the dispatcher's passthrough can be tested without a
+    real model."""
 
     def __init__(self, names: tuple[str | None, str | None]):
         self._names = names
 
     def disambiguate_filenames(self, record_a, record_b):
         return self._names
+
+
+# --- RoutingClassifier: executing a route ------------------------------------
+
+
+class _FixedResolver(Resolver):
+    """Answers with a fixed Suggestion, or abstains. Records whether it was
+    consulted, so a test can assert a later strategy was never reached."""
+
+    def __init__(self, suggestion=None, should_not_be_called=False, abstention=None):
+        self.suggestion = suggestion
+        self.abstention = abstention
+        self.should_not_be_called = should_not_be_called
+        self.calls = 0
+        self.ready_checked = False
+
+    def resolve(self, record, taxonomy, route):
+        self.calls += 1
+        if self.should_not_be_called:
+            raise AssertionError("this resolver should never have been consulted")
+        return self.suggestion if self.suggestion is not None else (self.abstention or Abstained.no_match())
+
+    def check_ready(self):
+        self.ready_checked = True
+
+
+def _dispatcher(resolvers, **config_overrides):
+    return RoutingClassifier(_config(**config_overrides), resolvers)
+
+
+def test_the_first_strategy_with_an_answer_wins():
+    answering = _FixedResolver(
+        Suggestion(category="Code/Archives", destination_subpath="Code/Archives/x.zip",
+                   confidence=1.0, reason="rule matched")
+    )
+    later = _FixedResolver(should_not_be_called=True)
+
+    suggestion = _dispatcher(
+        {Strategy.EXTENSION: answering, Strategy.TEXT_LLM: later}, classifier_backend="ollama"
+    ).classify(_record("x.zip"), TAXONOMY)
+
+    assert suggestion.category == "Code/Archives"
+    assert later.calls == 0
+
+
+def test_an_abstaining_strategy_hands_on_to_the_next():
+    abstaining = _FixedResolver(abstention=Abstained.no_match("no rule"))
+    answering = _FixedResolver(
+        Suggestion(category="Documents/Invoices", destination_subpath="Documents/Invoices/x.pdf",
+                   confidence=0.9, reason="llm answer")
+    )
+
+    suggestion = _dispatcher(
+        {Strategy.EXTENSION: abstaining, Strategy.TEXT_LLM: answering}, classifier_backend="ollama"
+    ).classify(_record("x.pdf"), TAXONOMY)
+
+    assert suggestion.reason == "llm answer"
+    assert answering.calls == 1
+
+
+def test_check_ready_reaches_every_resolver():
+    a, b = _FixedResolver(), _FixedResolver()
+
+    _dispatcher({Strategy.EXTENSION: a, Strategy.TEXT_LLM: b}, classifier_backend="ollama").check_ready()
+
+    assert a.ready_checked is True
+    assert b.ready_checked is True
+
+
+def test_check_ready_consults_a_shared_resolver_only_once():
+    # the Ollama resolver is registered under both LLM strategies, because
+    # which one applies is the route's call - walking the table naively
+    # would ping the same server twice per readiness check
+    shared = _FixedResolver()
+    calls = []
+    shared.check_ready = lambda: calls.append(1)
+
+    _dispatcher(
+        {Strategy.TEXT_LLM: shared, Strategy.VISION_LLM: shared}, classifier_backend="ollama"
+    ).check_ready()
+
+    assert calls == [1]
+
+
+def test_the_answering_strategy_is_recorded_on_the_suggestion():
+    # the diagnostic this refactor buys: which path answered, not just what
+    # it said
+    suggestion = _extension_only().classify(_record("backup.zip"), TAXONOMY)
+
+    assert suggestion.route == Strategy.EXTENSION
+
+
+def test_a_misconfigured_custom_rule_is_what_gets_reported():
+    # previously this explanation was built carefully and then discarded on
+    # the way to the next strategy, so a rule pointing at a category you
+    # never created failed silently
+    dispatcher = _dispatcher(
+        {Strategy.CUSTOM_RULE: CustomRuleResolver([("*.xyz", "Nonexistent")]),
+         Strategy.EXTENSION: ExtensionResolver()},
+        custom_rules=[("*.xyz", "Nonexistent")],
+    )
+
+    suggestion = dispatcher.classify(_record("notes.xyz"), TAXONOMY)
+
+    assert "Nonexistent" in suggestion.reason
+    assert "isn't in your configured taxonomy" in suggestion.reason
+
+
+def test_a_plain_miss_is_reported_when_nothing_was_misconfigured():
+    suggestion = _extension_only().classify(_record("notes.xyz"), TAXONOMY)
+
+    assert "no rule" in suggestion.reason
+
+
+def test_a_strategy_with_no_registered_resolver_is_skipped():
+    # what lets a test exercise one strategy in isolation without faking
+    # the route
+    answering = _FixedResolver(
+        Suggestion(category="Documents/Invoices", destination_subpath="Documents/Invoices/x.pdf",
+                   confidence=0.9, reason="llm answer")
+    )
+
+    suggestion = _dispatcher({Strategy.TEXT_LLM: answering}, classifier_backend="ollama").classify(
+        _record("x.pdf"), TAXONOMY
+    )
+
+    assert suggestion.reason == "llm answer"
+
+
+def test_the_more_specific_miss_is_the_one_reported():
+    # "no custom rule matched" is nearly content-free next to "no rule for
+    # extension '.xyz'" - the later strategy got closer to an answer, so
+    # its explanation is the useful one
+    dispatcher = _dispatcher(
+        {Strategy.CUSTOM_RULE: CustomRuleResolver([("*.ics", "Images/Photos")]),
+         Strategy.EXTENSION: ExtensionResolver()},
+        custom_rules=[("*.ics", "Images/Photos")],
+    )
+
+    suggestion = dispatcher.classify(_record("notes.xyz"), TAXONOMY)
+
+    assert "no rule for extension" in suggestion.reason
+
+
+def test_a_configuration_problem_still_outranks_a_later_plain_miss():
+    dispatcher = _dispatcher(
+        {Strategy.CUSTOM_RULE: CustomRuleResolver([("*.xyz", "Nonexistent")]),
+         Strategy.EXTENSION: ExtensionResolver()},
+        custom_rules=[("*.xyz", "Nonexistent")],
+    )
+
+    suggestion = dispatcher.classify(_record("notes.xyz"), TAXONOMY)
+
+    assert "Nonexistent" in suggestion.reason

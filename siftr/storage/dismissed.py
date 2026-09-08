@@ -14,31 +14,27 @@ until you explicitly ask to see rejected files again with the CLI's
 
 from __future__ import annotations
 
-import json
-import os
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 
 from siftr.models import DismissedFile
+from siftr.storage.jsonl import JsonlStore
 
 
 class DismissalLog:
     def __init__(self, path: Path):
-        self.path = path
+        self._store = JsonlStore(path)
+
+    @property
+    def path(self) -> Path:
+        return self._store.path
 
     def append(self, dismissal: DismissedFile) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(_to_json(dismissal)) + "\n")
-            f.flush()
-            os.fsync(f.fileno())  # survive a crash, not just an exception
+        self._store.append(_to_json(dismissal))
 
     def all(self) -> list[DismissedFile]:
-        if not self.path.exists():
-            return []
-        with self.path.open("r", encoding="utf-8") as f:
-            return [_from_json(json.loads(line)) for line in f if line.strip()]
+        return self._store.decode_all(_from_json)
 
     def dismissed_keys(self) -> set[str]:
         return {d.key for d in self.all()}

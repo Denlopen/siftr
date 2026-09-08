@@ -8,40 +8,37 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
-import threading
 from pathlib import Path
 
 from siftr.ai.prompts import PROMPT_VERSION
-from siftr.core.classifier import (
-    Classifier,
-    Suggestion,
-    wants_filename_suggestion,
-    wants_vision_classification,
-)
+from siftr.core.classifier import Resolution, Resolver, Route, Strategy, Suggestion
 from siftr.models import FileRecord
+from siftr.storage.jsonl import KeyedJsonlStore
+
+
 
 
 class ClassificationCache:
-    """Append-only JSONL store of classification results, same durability
-    pattern as storage/journal.py: read-all-lines on load (last write for a
-    key wins), append (not rewrite) on a new entry.
+    """Keyed store of classification results, so an unchanged file never
+    pays for the same LLM call twice.
 
-    get()/put() are called from multiple threads at once now that
-    planner.py classifies records concurrently, so both take a lock around
-    the shared in-memory dict and the file append - without it, two threads
-    writing at the same instant could interleave partial JSON lines and
-    corrupt the file, not just race on which value wins.
+    Durability, locking and compaction all come from KeyedJsonlStore (see
+    storage/jsonl.py); everything below is just this cache's own encoding
+    of a Suggestion.
     """
 
     def __init__(self, path: Path):
-        self.path = path
-        self._lock = threading.Lock()
-        self._entries: dict[str, dict] = self._read_all()
+        self._store = KeyedJsonlStore(path)
+
+    @property
+    def path(self) -> Path:
+        return self._store.path
+
+    def compact(self) -> None:
+        self._store.compact()
 
     def get(self, key: str) -> Suggestion | None:
-        with self._lock:
-            entry = self._entries.get(key)
+        entry = self._store.get(key)
         if entry is None:
             return None
         return Suggestion(
@@ -53,108 +50,90 @@ class ClassificationCache:
         )
 
     def put(self, key: str, suggestion: Suggestion) -> None:
-        entry = {
-            "key": key,
-            "category": suggestion.category,
-            "destination_subpath": suggestion.destination_subpath,
-            "confidence": suggestion.confidence,
-            "reason": suggestion.reason,
-            "suggested_filename": suggestion.suggested_filename,
-        }
-        with self._lock:
-            self._entries[key] = entry
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self.path.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(entry) + "\n")
-                f.flush()
-                os.fsync(f.fileno())
-
-    def _read_all(self) -> dict[str, dict]:
-        if not self.path.exists():
-            return {}
-        entries: dict[str, dict] = {}
-        with self.path.open("r", encoding="utf-8") as f:
-            for line in f:
-                if not line.strip():
-                    continue
-                entry = json.loads(line)
-                entries[entry["key"]] = entry
-        return entries
+        self._store.put(
+            key,
+            {
+                "key": key,
+                "category": suggestion.category,
+                "destination_subpath": suggestion.destination_subpath,
+                "confidence": suggestion.confidence,
+                "reason": suggestion.reason,
+                "suggested_filename": suggestion.suggested_filename,
+            },
+        )
 
 
 def make_key(
     record: FileRecord,
     taxonomy: dict[str, str],
+    route: Route,
     model: str,
     vision_model: str | None,
-    suggest_filenames_text: bool = False,
-    suggest_filenames_vision: bool = False,
-    flag_handwriting: bool = False,
 ) -> str:
-    # Deliberately keyed on cheap metadata (name/extension/size/mtime) plus
-    # whatever extractor.py already read (content_snippet, exif) - not on
-    # the file's absolute path (so the same file classified from two
-    # different locations shares a hit) and not on a full content hash
-    # (reading and hashing every file's bytes just to check the cache would
-    # undercut the whole point of caching). Also keyed on whether a rename
-    # was actually requested *for this file* (not just the raw config flags)
-    # - a code file is never asked regardless of either flag, and a text-
-    # classified file is never affected by suggest_filenames_vision (or
-    # vice versa), so toggling a flag that was never relevant to this
-    # record must not invalidate its cache entry. flag_handwriting is
-    # similarly only relevant on the vision path - it can never fire for a
-    # text-classified record, so it's only included in the key there. Also
-    # keyed on prompts.PROMPT_VERSION - none of the inputs above change when
-    # a prompt template's wording changes, so without this a prompt edit
+    # Keyed on cheap metadata plus whatever extractor.py already read, not
+    # on the file's absolute path (so the same file classified from two
+    # different locations shares a hit) and not on a full content hash -
+    # content_sample is a bounded slice, see scanner._content_sample.
+    #
+    # And keyed on the Route, which is the whole point: which model will be
+    # asked, whether a rename was requested for this file, whether
+    # handwriting will be asked about. Those used to be *predicted* here by
+    # re-deriving what classify() would decide, and the prediction could be
+    # wrong - an unreadable image made classify() fall back to text while
+    # this key still said vision, so a text-derived answer got stored under
+    # a vision key and served back later. The route is now decided once and
+    # handed to both, so they cannot disagree.
+    #
+    # Also keyed on prompts.PROMPT_VERSION - none of the inputs above change
+    # when a prompt template's wording changes, so without it a prompt edit
     # would silently keep serving pre-edit cached answers indefinitely.
-    will_use_vision = wants_vision_classification(record, vision_model)
-    suggest_filenames = suggest_filenames_vision if will_use_vision else suggest_filenames_text
     parts = {
         "filename": record.path.name,
         "extension": record.extension,
         "size_bytes": record.size_bytes,
         "modified_at": record.modified_at.isoformat(),
         "content_snippet": record.content_snippet,
+        "content_sample": record.content_sample,
         "exif": record.exif,
         "taxonomy": sorted(taxonomy.items()),
         "model": model,
         "vision_model": vision_model,
-        "want_rename": wants_filename_suggestion(record, suggest_filenames),
-        "flag_handwriting": flag_handwriting if will_use_vision else False,
+        # The executing strategy only - not the whole strategy list, so
+        # adding an unrelated custom rule doesn't invalidate every cached
+        # LLM answer.
+        "llm": (
+            Strategy.VISION_LLM.value
+            if Strategy.VISION_LLM in route.strategies
+            else Strategy.TEXT_LLM.value
+        ),
+        "want_rename": route.wants_rename,
+        "flag_handwriting": route.flag_handwriting,
         "prompt_version": PROMPT_VERSION,
     }
     blob = json.dumps(parts, sort_keys=True, default=str)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
-class CachingClassifier(Classifier):
-    """Wraps another Classifier, skipping it entirely on a cache hit.
+class CachingResolver(Resolver):
+    """Wraps the LLM resolver, skipping it entirely on a cache hit.
 
-    Only successful, non-zero-confidence results are cached. A confidence-
-    0.0 Suggestion is indistinguishable here from a technical failure
-    (Ollama unreachable, malformed response) rather than a genuine "nothing
-    fits" answer, and neither is worth reusing: a real failure should be
-    retried next run, not remembered forever, and a below-threshold result
-    never becomes an approved proposal either way.
+    Only successful, non-zero-confidence answers are cached. An abstention
+    is never cached (a malformed response should be retried, not
+    remembered), and neither is a technical failure - and a below-threshold
+    result would never become an approved proposal anyway.
     """
 
     def __init__(
         self,
-        inner: Classifier,
+        inner: Resolver,
         cache: ClassificationCache,
         model: str,
         vision_model: str | None = None,
-        suggest_filenames_text: bool = False,
-        suggest_filenames_vision: bool = False,
-        flag_handwriting: bool = False,
     ):
         self.inner = inner
         self.cache = cache
         self.model = model
         self.vision_model = vision_model
-        self.suggest_filenames_text = suggest_filenames_text
-        self.suggest_filenames_vision = suggest_filenames_vision
-        self.flag_handwriting = flag_handwriting
 
     def check_ready(self) -> None:
         self.inner.check_ready()
@@ -164,26 +143,18 @@ class CachingClassifier(Classifier):
     ) -> tuple[str | None, str | None]:
         # Not cached - a same-batch destination collision is rare enough
         # that caching this adds complexity (a new key scheme for a pair of
-        # records) for negligible savings, unlike classify() which runs once
+        # records) for negligible savings, unlike resolve() which runs once
         # per file, every run.
         return self.inner.disambiguate_filenames(record_a, record_b)
 
-    def classify(self, record: FileRecord, taxonomy: dict[str, str]) -> Suggestion:
-        key = make_key(
-            record,
-            taxonomy,
-            self.model,
-            self.vision_model,
-            self.suggest_filenames_text,
-            self.suggest_filenames_vision,
-            self.flag_handwriting,
-        )
+    def resolve(self, record: FileRecord, taxonomy: dict[str, str], route: Route) -> Resolution:
+        key = make_key(record, taxonomy, route, self.model, self.vision_model)
 
         cached = self.cache.get(key)
         if cached is not None:
             return cached
 
-        suggestion = self.inner.classify(record, taxonomy)
-        if suggestion.confidence > 0.0:
-            self.cache.put(key, suggestion)
-        return suggestion
+        outcome = self.inner.resolve(record, taxonomy, route)
+        if isinstance(outcome, Suggestion) and outcome.confidence > 0.0:
+            self.cache.put(key, outcome)
+        return outcome
