@@ -5,6 +5,7 @@ from datetime import datetime
 from io import BytesIO
 from pathlib import Path
 
+import pytest
 import pymupdf
 from docx import Document
 from openpyxl import Workbook
@@ -866,3 +867,93 @@ def test_non_pdf_extension_never_gets_a_page_image(tmp_path: Path):
     enriched = enrich(_record(txt_path))
 
     assert enriched.page_image is None
+
+
+# --- enrich() never raises ---------------------------------------------------
+#
+# Callers run enrich over a whole scan in a bare list comprehension, so
+# anything escaping one file costs every other file in the folder. These
+# are the escapes that actually happened, plus the backstop.
+
+
+def _encrypted_zip(path: Path) -> None:
+    """A zip whose entries are flagged encrypted - what any password-
+    protected archive in a Downloads folder looks like. The listing stays
+    readable; only reading an entry's bytes fails, and it fails with
+    RuntimeError rather than anything in the OSError family."""
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("IMG_1.jpg", b"\xff\xd8\xff" * 200)
+    raw = bytearray(path.read_bytes())
+    for i in range(len(raw) - 3):
+        if raw[i : i + 4] == b"PK\x03\x04":
+            raw[i + 6] |= 0x01
+        elif raw[i : i + 4] == b"PK\x01\x02":
+            raw[i + 8] |= 0x01
+    path.write_bytes(bytes(raw))
+
+
+def test_a_password_protected_zip_does_not_raise(tmp_path: Path):
+    archive = tmp_path / "photos.zip"
+    _encrypted_zip(archive)
+
+    enrich(_record(archive))  # must not raise
+
+
+def test_a_password_protected_zip_still_yields_its_listing(tmp_path: Path):
+    # The EXIF sample is the part that can't be read - the entry names
+    # still classify the archive, so this degrades rather than going blank.
+    archive = tmp_path / "photos.zip"
+    _encrypted_zip(archive)
+
+    enriched = enrich(_record(archive))
+
+    assert enriched.content_snippet is not None
+    assert "IMG_1.jpg" in enriched.content_snippet
+
+
+@pytest.mark.parametrize("extension", ["docx", "pptx", "xlsx"])
+def test_a_valid_zip_that_is_not_a_valid_office_package_does_not_raise(tmp_path: Path, extension):
+    # A half-finished download, or something else renamed .docx: a real zip
+    # whose XML is malformed. The library's own PackageNotFoundError never
+    # fires - lxml raises XMLSyntaxError from inside the constructor.
+    path = tmp_path / f"report.{extension}"
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("[Content_Types].xml", "<garbage")
+
+    enriched = enrich(_record(path))
+
+    assert enriched.content_snippet is None  # filename-only classification
+
+
+def test_an_extractor_that_raises_anything_leaves_the_record_unenriched(tmp_path: Path, monkeypatch):
+    # The backstop. Individual extractors catch what they can name; this is
+    # what keeps the next unnameable parser failure from costing a whole run.
+    path = tmp_path / "notes.py"
+    path.write_text("print('hello')")
+
+    def _boom(_path):
+        raise ValueError("some parser's undocumented failure mode")
+
+    monkeypatch.setitem(extractor_module._SNIPPET_EXTRACTORS, ".py", _boom)
+
+    enriched = enrich(_record(path))
+
+    assert enriched.content_snippet is None
+    assert enriched.path == path  # the record itself survives intact
+
+
+def test_one_unreadable_file_does_not_stop_the_others_in_the_same_scan(tmp_path: Path):
+    # The shape that matters: enrich() is called across a whole folder, and
+    # a single bad file used to take every good one down with it.
+    _encrypted_zip(tmp_path / "photos.zip")
+    with zipfile.ZipFile(tmp_path / "report.docx", "w") as zf:
+        zf.writestr("[Content_Types].xml", "<garbage")
+    good = tmp_path / "script.py"
+    good.write_text("import os\n")
+
+    enriched = [enrich(_record(p)) for p in sorted(tmp_path.iterdir())]
+
+    by_name = {r.path.name: r for r in enriched}
+    assert by_name["script.py"].content_snippet == "import os"
+    assert by_name["photos.zip"].content_snippet is not None
+    assert by_name["report.docx"].content_snippet is None

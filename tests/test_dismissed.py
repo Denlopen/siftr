@@ -56,3 +56,15 @@ def test_dismissed_keys_is_empty_for_a_log_that_was_never_written(tmp_path: Path
     log = DismissalLog(tmp_path / "dismissed.jsonl")
 
     assert log.dismissed_keys() == set()
+
+
+def test_a_truncated_line_does_not_make_the_log_unreadable(tmp_path: Path):
+    # Worse than the other logs: dismissed_keys() is consulted at the top
+    # of every `siftr run` and every /api/run, so a single damaged line
+    # here used to break scanning entirely, not just one command.
+    log = DismissalLog(tmp_path / "dismissed.jsonl")
+    log.append(_dismissal("key-1"))
+    with log.path.open("a", encoding="utf-8") as f:
+        f.write('{"key": "hal')
+
+    assert log.dismissed_keys() == {"key-1"}

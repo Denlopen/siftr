@@ -95,6 +95,12 @@ scan -> extract -> classify -> plan -> [YOU APPROVE] -> execute -> journal
 Everything left of `[YOU APPROVE]` is read-only. Nothing on disk changes
 until you explicitly approve a proposal.
 
+`siftr/session.py` drives that whole pipeline, and both interfaces drive
+it rather than reimplementing it - so the CLI and the web GUI behave
+identically by construction. Each interface owns only what genuinely
+differs: prompting and printing for the terminal, routing and JSON for
+the browser.
+
 ### 1. Scan (`siftr/core/scanner.py`)
 
 Walks each `watch_dir` recursively (`os.walk`, `followlinks=False` so a
@@ -125,43 +131,59 @@ later run:
 
 ### 3. Classify (`siftr/core/classifier.py`)
 
-Every classifier implements the same interface and returns a `Suggestion`
-(category, confidence, reason, optional filename). They compose into a
-cheap-first chain:
+Routing is decided **once, up front**, by `route_for(record, config)` - a
+pure function returning a `Route`: which strategies may answer this file,
+in order, plus whether a rename was requested and whether to ask about
+handwriting. Resolvers then execute that route, cheapest first, and the
+first one with an answer wins.
 
 ```
-CustomRuleClassifier   (your filename globs - free, certain, checked first)
-        |  (no match)
-        v
-RuleBasedClassifier    (hardcoded extension rules - .zip, .jpg, installers... - free)
-        |  (no match, or deferred - see below)
-        v
-OllamaClassifier       (reads taxonomy + filename + content, wrapped in a cache)
+route_for(record, config) -> Route(strategies=(...), wants_rename=..., ...)
+
+CUSTOM_RULE   your filename globs - free, certain, always first
+     |  (abstains)
+     v
+EXTENSION     hardcoded extension rules - .zip, .jpg, installers... - free
+     |  (abstains, or omitted from the route entirely - see below)
+     v
+TEXT_LLM / VISION_LLM    exactly one of the two, chosen in the route
 ```
 
-- **`CustomRuleClassifier`**: matches `record.path.name` against your
+Making the route data rather than a nesting of wrapper classes matters for
+three reasons: the cache keys on the very same `Route` the dispatcher
+executes (so it can never cache an answer to a question that wasn't
+asked), abstention is an explicit `Abstained` rather than a zero-confidence
+`Suggestion` meaning four different things, and `siftr taxonomy test`
+prints which strategy actually answered - a surprising result is usually a
+routing surprise, and that used to be invisible.
+
+- **`CustomRuleResolver`**: matches `record.path.name` against your
   `custom_rules` glob patterns (same `fnmatch` syntax as `ignore_patterns`).
   A match is confidence 1.0 and costs no LLM call at all. If the matched
-  category isn't actually in your taxonomy, it falls through gracefully
-  (Unsorted, not an error) rather than blocking the rest of the pipeline.
-- **`RuleBasedClassifier`**: a fixed, small set of extensions where the
+  category isn't actually in your taxonomy it abstains rather than erroring,
+  and says so - that explanation now reaches you when nothing else answers
+  either, instead of being discarded on the way to the next strategy.
+- **`ExtensionResolver`**: a fixed, small set of extensions where the
   extension alone genuinely determines the answer (archives, installers,
   unambiguous images) - deliberately excludes anything ambiguous like
   `.pdf`/`.docx`, which could be almost anything.
-- **`DeferringClassifier`**: a wrapper that forces the classifier beneath it
-  to back off for records a smarter stage should handle instead - e.g. an
-  ordinary `.jpg` would otherwise always win on `RuleBasedClassifier`'s
-  confident extension rule before the vision model (and anything gated on
-  it, like handwriting detection) ever gets a look; a `.zip` would always
-  get rule-matched to `Code/Archives` before its peeked contents (maybe
-  mostly photos) get considered.
-- **`OllamaClassifier`**: the real reasoning stage. Reads the taxonomy and
+- **Leaving the extension rules out**: for records where a real look at the
+  content would know better, `EXTENSION` simply isn't in the route. An
+  ordinary `.jpg` would otherwise always win on its confident extension
+  rule before the vision model (and anything gated on it, like handwriting
+  detection) ever got a look; a `.zip` would get rule-matched to
+  `Code/Archives` before its peeked contents (maybe mostly photos) were
+  considered. Expressed as "don't offer this strategy" rather than
+  "offer it and have it decline".
+- **`OllamaResolver`**: the real reasoning stage. Reads the taxonomy and
   the file's filename/content_snippet, asks the model for a category,
   confidence, and reason. Two independent paths:
-  - **Text path**: real extracted text (a PDF's actual words). Used
-    whenever a `content_snippet` exists.
-  - **Vision path**: sent to `vision_model` instead, for an actual image
-    file or a rendered scanned-PDF page. Handwriting-detection
+  - **Text path** (`TEXT_LLM`): real extracted text (a PDF's actual words).
+    Used whenever a `content_snippet` exists.
+  - **Vision path** (`VISION_LLM`): sent to `vision_model` instead, for an
+    actual image file or a rendered scanned-PDF page. If the file can't be
+    read at that point it's reported as a failure and retried next run,
+    rather than silently downgraded to a filename-only guess. Handwriting-detection
     (`flag_handwriting`) and vision-derived renames
     (`suggest_filenames_vision`) only apply here, since reading pixels is
     meaningfully less reliable than reading extracted text - a specific-
@@ -179,9 +201,9 @@ OllamaClassifier       (reads taxonomy + filename + content, wrapped in a cache)
   confident. The destination path is always rebuilt from the (taxonomy-
   validated) category plus the real filename - never taken from the
   model's own output.
-- **`HybridClassifier`**: tries a fast classifier first, only pays for the
-  LLM when the fast one has nothing to say (confidence 0.0).
-- **`CachingClassifier`**: wraps `OllamaClassifier`, keyed by everything
+- **`RoutingClassifier`**: executes the route - asks each strategy in turn,
+  first answer wins, and records which one it was on the `Suggestion`.
+- **`CachingResolver`**: wraps `OllamaResolver`, keyed by everything
   that can change the answer (see [Storage & caching](#storage--caching)).
   An unchanged file is never re-classified.
 
@@ -211,7 +233,7 @@ Turns raw `Suggestion`s into a `Plan` of `Proposal`s:
 - Refuses any destination that would resolve outside `watch_dir` - the one
   hard security boundary, checked independently of anything upstream.
 
-### 5. Review (`siftr/interfaces/cli.py`)
+### 5. Review (`siftr/interfaces/cli.py`, `siftr/interfaces/web.py`)
 
 The only place a human decision happens. Each proposal: `[y]es` / `[n]o` /
 `[e]dit` (type a different destination) / `[a]ll remaining` / `[q]uit`.
@@ -280,7 +302,12 @@ keeps a timestamped backup of what was there before.
 ## Storage & caching
 
 Everything durable lives under `~/.config/siftr/` as append-only JSONL,
-fsync'd on every write:
+fsync'd on every write. All five files share one implementation
+(`siftr/storage/jsonl.py`), so they behave the same under stress: a line
+left damaged by a crash mid-write is skipped with a warning rather than
+making the whole file unreadable, whole-file rewrites are atomic
+(`siftr/atomic.py`), and the two caches compact themselves once most of
+the file is superseded rows.
 
 | File | What it is |
 |---|---|
@@ -291,9 +318,21 @@ fsync'd on every write:
 | `dismissed.jsonl` | Files you rejected with `[n]o` |
 
 Both caches key on **content identity** (filename + extension + size +
-mtime), never on absolute path - so the same file classified from two
-different locations shares a cache hit, and a moved file doesn't lose its
-cache entry. The classification cache additionally keys on your whole
+mtime + a hash of a bounded slice of the file's actual bytes), never on
+absolute path - so the same file classified from two different locations
+shares a cache hit, and a moved file doesn't lose its cache entry. The
+byte sample is what keeps that from over-matching: without it, two
+genuinely different files with the same name, size, and mtime - exactly
+what `cp -p`, `tar -x`, or `rsync -t` produce - counted as the same file,
+and one could be classified from the other's content. Only the first and
+last 64KB are read, so the cost doesn't grow with file size.
+
+> **Upgrading:** adding the byte sample changed the key, so both caches
+> rebuild themselves once on your next run (harmless - they're caches),
+> and files you'd previously rejected with `[n]o` are proposed one more
+> time before the new-format dismissal sticks.
+
+The classification cache additionally keys on your whole
 taxonomy, the model name(s), whether a rename was actually being requested
 for that specific file, and a hash of the prompt templates themselves - so
 editing a taxonomy hint, switching models, or fixing a prompt's wording

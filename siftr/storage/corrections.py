@@ -10,32 +10,28 @@ way every other model-facing decision in this project stays human-reviewed.
 
 from __future__ import annotations
 
-import json
-import os
 from collections import Counter
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 
 from siftr.models import Correction
+from siftr.storage.jsonl import JsonlStore
 
 
 class CorrectionLog:
     def __init__(self, path: Path):
-        self.path = path
+        self._store = JsonlStore(path)
+
+    @property
+    def path(self) -> Path:
+        return self._store.path
 
     def append(self, correction: Correction) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(_to_json(correction)) + "\n")
-            f.flush()
-            os.fsync(f.fileno())  # survive a crash, not just an exception
+        self._store.append(_to_json(correction))
 
     def all(self) -> list[Correction]:
-        if not self.path.exists():
-            return []
-        with self.path.open("r", encoding="utf-8") as f:
-            return [_from_json(json.loads(line)) for line in f if line.strip()]
+        return self._store.decode_all(_from_json)
 
     def summarize(self) -> list[tuple[tuple[str, str], int, str | None]]:
         """(original_category, corrected_category) pairs with counts (most

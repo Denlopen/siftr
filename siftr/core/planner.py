@@ -23,11 +23,15 @@ from siftr.core.classifier import Classifier, Suggestion
 from siftr.models import FileRecord, Plan, Proposal
 
 # classify() calls are I/O-bound (waiting on Ollama's HTTP response), so
-# threads genuinely overlap them despite the GIL - no need for asyncio. A
-# single local Ollama server/GPU has a real ceiling on how much concurrent
-# inference actually helps, so this is a modest default, not an attempt to
-# max out throughput.
-_DEFAULT_MAX_WORKERS = 4
+# threads genuinely overlap them despite the GIL - no need for asyncio.
+#
+# Low on purpose. Ollama serves one local model, so concurrent requests
+# queue rather than parallelise, and the wait counts against each file's
+# own timeout: measured directly with four 8B classifications in flight,
+# one of them hit the 180s timeout and failed for no reason but
+# contention. Raising this makes runs fail sooner, not finish faster,
+# unless you're genuinely serving several models at once.
+_DEFAULT_MAX_WORKERS = 2
 
 # Below this, a content_snippet is too short/generic (e.g. a single line)
 # for a similarity ratio to mean anything - short snippets can coincidentally
@@ -65,6 +69,7 @@ def build_plan(
     already_organized = _find_already_organized(records, suggestions, watch_dir)
     suggestions = _disambiguate_collisions(records, suggestions, watch_dir, classifier, already_organized)
     duplicate_notes = _find_duplicate_notes(records, suggestions, already_organized)
+    sources_leaving = _sources_leaving(records, suggestions, already_organized, confidence_threshold)
 
     for i, (record, suggestion) in enumerate(zip(records, suggestions)):
         if suggestion.failed:
@@ -76,12 +81,19 @@ def build_plan(
         if suggestion.confidence < confidence_threshold:
             continue
 
-        candidate = _candidate_destination(watch_dir, suggestion.destination_subpath)
+        try:
+            candidate = _candidate_destination(watch_dir, suggestion.destination_subpath)
+        except UnsafeDestination as e:
+            # A single escaping subpath used to abort the whole plan. It's
+            # exactly the case this module exists to catch, so refusing it
+            # is right - refusing every *other* file alongside it isn't.
+            plan.failures.append((record.path.name, str(e)))
+            continue
 
         if candidate == record.path.resolve():
             continue  # already exactly where it belongs - nothing to propose
 
-        destination = _dedupe(candidate, taken_destinations)
+        destination = _dedupe(candidate, taken_destinations, sources_leaving)
         taken_destinations.add(destination)
 
         plan.proposals.append(
@@ -111,7 +123,7 @@ def _classify_all(
     if max_workers <= 1 or total <= 1:
         results = []
         for record in records:
-            results.append(classifier.classify(record, taxonomy))
+            results.append(_safe_classify(classifier, record, taxonomy))
             if on_progress:
                 on_progress(len(results), total)
         return results
@@ -125,7 +137,8 @@ def _classify_all(
     completed = 0
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         future_to_index = {
-            executor.submit(classifier.classify, record, taxonomy): i for i, record in enumerate(records)
+            executor.submit(_safe_classify, classifier, record, taxonomy): i
+            for i, record in enumerate(records)
         }
         for future in as_completed(future_to_index):
             results[future_to_index[future]] = future.result()
@@ -133,6 +146,58 @@ def _classify_all(
             if on_progress:
                 on_progress(completed, total)
     return results
+
+
+def _safe_classify(classifier: Classifier, record: FileRecord, taxonomy: dict[str, str]) -> Suggestion:
+    """Classifier.classify is documented never to raise for an unrecognized
+    file, but "documented" isn't "guaranteed" - a cache write hitting a
+    full disk, or a bug in any of the six classifier wrappers, lands here
+    instead. Without this the exception escapes as_completed() and destroys
+    the entire batch, so one unlucky file costs every other file's work
+    too. Reported the same way a genuine backend failure is: failed=True,
+    which planner surfaces in Plan.failures for the user to see.
+    """
+    try:
+        return classifier.classify(record, taxonomy)
+    except Exception as e:
+        return Suggestion(
+            category="Unsorted",
+            destination_subpath="",
+            confidence=0.0,
+            reason=f"classifier raised {type(e).__name__}: {e}",
+            failed=True,
+        )
+
+
+def _sources_leaving(
+    records: list[FileRecord],
+    suggestions: list[Suggestion],
+    already_organized: set[int],
+    confidence_threshold: float,
+) -> set[Path]:
+    """Paths that won't be occupied by the end of this batch, because the
+    file sitting there is itself being proposed for a move.
+
+    Lets _dedupe hand a later file the slot an earlier one is vacating
+    instead of pushing it to "name (1)" over ground that's about to be
+    free. Mirrors build_plan's own conditions for turning a suggestion into
+    a proposal - a file that's below the threshold, has no suggestion, or
+    is already exactly where it belongs is *staying*, and offering its
+    location to something else would propose writing over a file nobody
+    asked to move.
+
+    Still only a planning-time nicety either way: executor.py re-checks the
+    destination immediately before every move, so a vacancy that doesn't
+    happen (the occupant's move rejected during review, or failed) is
+    caught there and reported rather than overwriting anything.
+    """
+    return {
+        records[i].path.resolve()
+        for i, suggestion in enumerate(suggestions)
+        if suggestion.destination_subpath
+        and suggestion.confidence >= confidence_threshold
+        and i not in already_organized
+    }
 
 
 def _find_already_organized(records: list[FileRecord], suggestions: list[Suggestion], watch_dir: Path) -> set[int]:
@@ -149,7 +214,10 @@ def _find_already_organized(records: list[FileRecord], suggestions: list[Suggest
     for i, suggestion in enumerate(suggestions):
         if not suggestion.destination_subpath or suggestion.confidence <= 0.0:
             continue
-        candidate = _candidate_destination(watch_dir, suggestion.destination_subpath)
+        try:
+            candidate = _candidate_destination(watch_dir, suggestion.destination_subpath)
+        except UnsafeDestination:
+            continue  # can't be "already where it belongs" - build_plan reports it
         if candidate == records[i].path.resolve():
             already_organized.add(i)
     return already_organized
@@ -200,7 +268,10 @@ def _disambiguate_collisions(
             # miss it, silently turning a stable, already-organized file into
             # an unwanted rename+move proposal it never asked for.
             continue
-        candidate = _candidate_destination(watch_dir, suggestion.destination_subpath)
+        try:
+            candidate = _candidate_destination(watch_dir, suggestion.destination_subpath)
+        except UnsafeDestination:
+            continue  # never a disambiguation candidate - build_plan reports it
         by_candidate[candidate].append(i)
 
     updated = list(suggestions)
@@ -317,20 +388,25 @@ def _duplicate_note(this_record: FileRecord, other_record: FileRecord) -> str:
     return f"possible duplicate of {other_record.path.name!r} - {relation}, you decide which to keep"
 
 
-def _dedupe(candidate: Path, taken: set[Path]) -> Path:
+def _dedupe(candidate: Path, taken: set[Path], sources_leaving: set[Path] = frozenset()) -> Path:
     # Checked against both this plan's other proposals (taken) and the real
     # filesystem (.exists()) so two files never get proposed to the same
     # spot, and we never plan to silently overwrite something already
     # there. This is a planning-time nicety, not a guarantee - time passes
     # between a user approving a plan and executor.py running it, so
     # executor.py must re-check immediately before every move regardless.
-    if candidate not in taken and not candidate.exists():
+    def _free(path: Path) -> bool:
+        if path in taken:
+            return False
+        return not path.exists() or path in sources_leaving
+
+    if _free(candidate):
         return candidate
 
     stem, suffix, parent = candidate.stem, candidate.suffix, candidate.parent
     attempt = 1
     while True:
         alternative = parent / f"{stem} ({attempt}){suffix}"
-        if alternative not in taken and not alternative.exists():
+        if _free(alternative):
             return alternative
         attempt += 1

@@ -31,10 +31,13 @@ classifier:
   backend: rules         # rules | ollama
   model: llama3.2        # used when backend is ollama
   timeout_seconds: 30    # how long to wait for an ollama response before giving up
-  max_concurrency: 4     # how many files to classify at once (ollama backend only) -
+  max_concurrency: 2     # how many files to classify at once (ollama backend only) -
     #   each classify() call is I/O-bound waiting on Ollama's response, so
-    #   threads overlap them; there's a real ceiling from one local GPU, so
-    #   this is a modest default, not an attempt to max out throughput.
+    #   threads overlap them. Deliberately low: Ollama serves one local
+    #   model, so extra requests queue instead of running in parallel, and
+    #   that queueing counts against each file's own timeout_seconds.
+    #   Four at once was measured timing a file out purely from
+    #   contention - raise this only if you're serving several models.
   # vision_model: llava:7b  # optional: reads scanned/text-less PDFs (receipts,
   #   signed paper docs) by rendering the first page as an image, and reads
   #   actual image files (.jpg/.png) directly by their real pixels instead of
@@ -48,7 +51,7 @@ classifier:
     #   content-derived filename for eligible files whose classification came
     #   from real extracted text - PDF text, code, etc. (e.g. a hash-named
     #   download becomes "Acme Invoice 4471.pdf"). Never applied to source
-    #   code/notebooks (.py, .java, .ipynb, etc.) - a rename there risks
+    #   code/notebooks (.py, .java, .ipynb, etc.) or to archives - a rename there risks
     #   silently breaking something that references the file by name, which
     #   a plain move never does. Always shown as an explicit "RENAMING to:"
     #   line during review - it needs your approval just like any move.

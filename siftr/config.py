@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-import os
 import shutil
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
 import yaml
+
+from siftr.atomic import atomic_write_text
 
 # siftr/config.py -> siftr/ (package dir) -> repo root -> config/default.yaml
 _PACKAGED_DEFAULT = Path(__file__).resolve().parent.parent / "config" / "default.yaml"
@@ -22,7 +23,7 @@ class ConfigError(Exception):
 
 
 _DEFAULT_TIMEOUT_SECONDS = 30
-_DEFAULT_MAX_CONCURRENCY = 4
+_DEFAULT_MAX_CONCURRENCY = 2
 
 
 @dataclass
@@ -60,22 +61,50 @@ def load_raw(path: Path) -> dict:
 
 
 def save_raw(path: Path, raw: dict) -> None:
-    """Atomic write (temp file + rename) so a crash mid-write can never
+    """Atomic write (see siftr/atomic.py) so a crash mid-write can never
     leave a half-written config on disk, plus a timestamped backup of
     whatever was there before - the same by-hand safety net this project
     has been using all night, just automatic now."""
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
-        backup = path.with_name(f"{path.name}.bak-{datetime.now():%Y%m%d_%H%M%S}")
-        shutil.copy2(path, backup)
+        _write_backup(path)
+        _prune_backups(path)
 
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    with tmp.open("w", encoding="utf-8") as f:
-        # sort_keys=False preserves category/section order instead of
-        # alphabetizing them; a huge width keeps each long hint string on
-        # one line instead of PyYAML folding it across several.
-        yaml.safe_dump(raw, f, default_flow_style=False, sort_keys=False, allow_unicode=True, width=1_000_000)
-    os.replace(tmp, path)
+    # sort_keys=False preserves category/section order instead of
+    # alphabetizing them; a huge width keeps each long hint string on one
+    # line instead of PyYAML folding it across several.
+    atomic_write_text(
+        path,
+        yaml.safe_dump(raw, default_flow_style=False, sort_keys=False, allow_unicode=True, width=1_000_000),
+    )
+
+
+# Enough to walk back a bad editing session, few enough that the config
+# directory doesn't silently accumulate one file per edit forever.
+_BACKUPS_TO_KEEP = 10
+
+
+def _write_backup(path: Path) -> None:
+    # Second precision alone collides: the GUI's taxonomy and rules panels
+    # can easily write twice within one second, and the second write would
+    # then overwrite the backup of the first - losing exactly the state
+    # someone would want back.
+    stamp = f"{datetime.now():%Y%m%d_%H%M%S}"
+    backup = path.with_name(f"{path.name}.bak-{stamp}")
+    suffix = 1
+    while backup.exists():
+        backup = path.with_name(f"{path.name}.bak-{stamp}-{suffix}")
+        suffix += 1
+    shutil.copy2(path, backup)
+
+
+def _prune_backups(path: Path) -> None:
+    backups = sorted(path.parent.glob(f"{path.name}.bak-*"))
+    for stale in backups[:-_BACKUPS_TO_KEEP]:
+        try:
+            stale.unlink()
+        except OSError:
+            continue  # someone else's to worry about - never fail a save over it
 
 
 def _resolve_for_edit(path: Path | None) -> tuple[dict, Path]:

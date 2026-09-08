@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import mimetypes
 import os
 from datetime import datetime
@@ -107,9 +108,18 @@ def _is_ignored(name: str, relative_path: str, patterns: list[str], is_dir: bool
     return False
 
 
+# Enough of a file to tell two documents apart without the cost scaling
+# with file size: a 4GB disk image is sampled exactly as cheaply as a 200KB
+# PDF. Head and tail rather than head alone because files from one
+# generator (two PDFs from the same exporter, two archives from the same
+# tool) can share a surprising amount of their opening bytes.
+_SAMPLE_BYTES = 64 * 1024
+
+
 def build_record(path: Path) -> FileRecord:
     """Public so callers with a single known file (e.g. `siftr taxonomy
-    test`) can build a FileRecord without walking a whole directory."""
+    test`, or logging a dismissal) can build a FileRecord without walking a
+    whole directory."""
     stat = path.stat()
     mime_type, _ = mimetypes.guess_type(path.name)
     return FileRecord(
@@ -118,4 +128,45 @@ def build_record(path: Path) -> FileRecord:
         modified_at=datetime.fromtimestamp(stat.st_mtime),
         extension=path.suffix.lower(),
         mime_type=mime_type,
+        content_sample=_content_sample(path, stat.st_size),
     )
+
+
+def _content_sample(path: Path, size_bytes: int) -> str | None:
+    """Hash a bounded slice of the real bytes, for the caches to key on.
+
+    Without this, "is this the same file?" was answered by name + size +
+    mtime alone, and two genuinely different files answer that identically
+    all the time - `cp -p`, `tar -x`, `rsync -t`, or simply two project
+    folders under one watch dir. The consequence wasn't a wasted cache
+    slot, it was file B being classified from file A's extracted text and
+    filed on a reason the reviewer had no way to tell was about a
+    different file.
+
+    Deliberately still not the whole file: reading everything just to
+    check a cache defeats the cache. Deliberately still not the path
+    either, so a backup copy and its live original keep sharing a hit -
+    that property is the reason this key ignores location in the first
+    place.
+
+    None when the bytes can't be read (vanished, no permission, a device
+    node); callers treat that as "no extra signal", the same behavior as
+    before this existed.
+    """
+    try:
+        with path.open("rb") as f:
+            head = f.read(_SAMPLE_BYTES)
+            tail = b""
+            if size_bytes > 2 * _SAMPLE_BYTES:
+                # Below that, head already covers the whole file and the
+                # extra seek would just re-read bytes we have.
+                try:
+                    f.seek(-_SAMPLE_BYTES, os.SEEK_END)
+                    tail = f.read(_SAMPLE_BYTES)
+                except OSError:
+                    # Raced with a truncation, or an unseekable file - the
+                    # head hash on its own is still better than nothing.
+                    tail = b""
+    except OSError:
+        return None
+    return hashlib.sha256(head + tail).hexdigest()

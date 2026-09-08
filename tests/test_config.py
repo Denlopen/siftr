@@ -31,7 +31,7 @@ def test_loads_a_minimal_valid_config(tmp_path: Path):
     assert config.classifier_model == "llama3.2"  # default
     assert config.classifier_timeout_seconds == 30  # default
     assert config.classifier_vision_model is None  # default
-    assert config.classifier_max_concurrency == 4  # default
+    assert config.classifier_max_concurrency == 2  # default
     assert config.classifier_suggest_filenames_text is False  # default
     assert config.classifier_suggest_filenames_vision is False  # default
     assert config.classifier_flag_handwriting is False  # default

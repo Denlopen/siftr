@@ -1,7 +1,16 @@
 """Suggest a category + destination for a FileRecord.
 
-Two interchangeable backends, both returning the same shape, so `planner.py`
-never needs to know which one produced a suggestion.
+Routing is decided once, up front, by route_for() - a pure function of the
+record and your config that says which strategies may answer, in order.
+Resolvers then execute that route; the first one with an answer wins.
+
+This used to be implicit in how a stack of decorator classes was nested,
+which meant the policy lived in a shape nothing stated out loud. It went
+wrong exactly the way that arrangement invites: a deferral layer wrapped
+one level too high, so a user's own filename rule was silently skipped in
+favour of the LLM. Making the route data means you can print it, test it,
+and - crucially - key a cache on it instead of guessing what the
+classifier is about to do.
 """
 
 from __future__ import annotations
@@ -11,11 +20,13 @@ import re
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from enum import StrEnum
 from numbers import Real
 from pathlib import Path
 
 from siftr.ai import ollama_client, prompts
 from siftr.ai.ollama_client import DEFAULT_TIMEOUT_SECONDS, OllamaError
+from siftr.config import Config
 from siftr.models import FileRecord
 
 # Extensions the rule-based classifier will commit to with full confidence,
@@ -64,6 +75,14 @@ _RENAME_EXCLUDED_EXTENSIONS = {
     ".py", ".js", ".jsx", ".ts", ".tsx", ".go", ".rs", ".java", ".kt",
     ".c", ".h", ".cpp", ".hpp", ".cs", ".rb", ".php", ".swift", ".sh",
     ".ipynb",
+    # Archives, for a different reason than the code above: not that the
+    # name is load-bearing, but that there is nothing to base a new one on.
+    # All an archive offers is a listing of the names inside it, and a
+    # rename derived from that is worse than the name it replaces -
+    # observed directly, "project-src.zip" became "Archive README.zip",
+    # trading the one meaningful word in the name for the title of a file
+    # that happened to be inside.
+    ".zip", ".tar", ".gz", ".tgz", ".rar", ".7z",
 }
 
 _MAX_SUGGESTED_FILENAME_LENGTH = 100
@@ -95,12 +114,14 @@ def wants_filename_suggestion(record: FileRecord, suggest_filenames: bool) -> bo
 
 
 def wants_vision_classification(record: FileRecord, vision_model: str | None) -> bool:
-    """Best-effort prediction of whether OllamaClassifier.classify() will
-    route this record to the vision model - used by the cache to build a
-    key without duplicating classify()'s actual file-readability check (a
-    record whose image file becomes unreadable between scan and classify
-    still falls back to text there; this is a good-enough approximation for
-    a cache key, not a guarantee of what will actually happen)."""
+    """Whether this record should be read as pixels rather than text - a
+    rendered page from a text-less PDF, or an image file's own content.
+
+    Consulted by route_for() alone, and the answer it gives *is* the
+    decision. It used to be called a second time by the cache, to guess
+    what classify() was about to choose; the two could disagree, and did.
+    Nothing predicts any more.
+    """
     if not vision_model:
         return False
     if not record.content_snippet and record.page_image:
@@ -118,6 +139,93 @@ def wants_content_aware_classification(record: FileRecord) -> bool:
     return record.extension.lower() in _PEEKABLE_ARCHIVE_EXTENSIONS and bool(record.content_snippet)
 
 
+class Strategy(StrEnum):
+    """A way of deciding a category. Recorded on every Suggestion, so
+    `siftr taxonomy test` can show which path actually answered rather
+    than only what it said - the missing diagnostic that would have made
+    the shadowed-custom-rule bug obvious at a glance."""
+
+    CUSTOM_RULE = "custom_rule"
+    EXTENSION = "extension"
+    TEXT_LLM = "text_llm"
+    VISION_LLM = "vision_llm"
+
+
+@dataclass(frozen=True)
+class Route:
+    """How one record will be classified, settled before anything runs.
+
+    `strategies` is ordered: each is asked in turn and the first with an
+    answer wins. A strategy that shouldn't apply is simply absent, rather
+    than present-and-then-skipped, which is what the old DeferringClassifier
+    faked by returning a zero-confidence result it didn't believe.
+
+    `wants_rename` and `flag_handwriting` are settled here too, once. The
+    cache keys on this exact object and the dispatcher executes it, so the
+    two can no longer disagree about what was going to happen - which is
+    precisely how a text-derived answer used to end up cached under a
+    vision key.
+    """
+
+    strategies: tuple[Strategy, ...]
+    wants_rename: bool = False
+    flag_handwriting: bool = False
+
+
+def route_for(record: FileRecord, config: Config) -> Route:
+    """Pure: no I/O, no network, no filesystem. Cheap enough to call twice
+    (once to build a cache key, once to classify) and safe to assert on
+    directly in tests."""
+    llm: Strategy | None = None
+    if config.classifier_backend == "ollama":
+        llm = (
+            Strategy.VISION_LLM
+            if wants_vision_classification(record, config.classifier_vision_model)
+            else Strategy.TEXT_LLM
+        )
+
+    strategies: list[Strategy] = []
+    if config.custom_rules:
+        # Always first: a rule you configured yourself should never lose to
+        # a generic built-in guess, and should never cost an LLM call.
+        strategies.append(Strategy.CUSTOM_RULE)
+    if not _content_would_beat_the_extension(record, config, llm):
+        strategies.append(Strategy.EXTENSION)
+    if llm is not None:
+        strategies.append(llm)
+
+    suggest_filenames = (
+        config.classifier_suggest_filenames_vision
+        if llm is Strategy.VISION_LLM
+        else config.classifier_suggest_filenames_text
+    )
+    return Route(
+        strategies=tuple(strategies),
+        wants_rename=wants_filename_suggestion(record, suggest_filenames),
+        flag_handwriting=config.classifier_flag_handwriting and llm is Strategy.VISION_LLM,
+    )
+
+
+def _content_would_beat_the_extension(record: FileRecord, config: Config, llm: Strategy | None) -> bool:
+    """Whether to leave the extension rules out of the route entirely.
+
+    They're confident and context-blind: ".jpg -> Images/Photos" wins
+    before anything looks at the actual pixels, and ".zip -> Code/Archives"
+    wins over a peeked listing showing a photo dump. Where a real look at
+    the content is available and would know better, the extension rules
+    simply don't get offered.
+
+    Only meaningful when there is something to defer *to* - under
+    `backend: rules` the extension rules are all there is, so they always
+    run, exactly as before.
+    """
+    if llm is None:
+        return False
+    return wants_vision_classification(
+        record, config.classifier_vision_model
+    ) or wants_content_aware_classification(record)
+
+
 @dataclass
 class Suggestion:
     category: str
@@ -125,6 +233,7 @@ class Suggestion:
     confidence: float
     reason: str
     suggested_filename: str | None = None
+    route: Strategy | None = None  # which strategy actually answered
     # True only for a genuine technical failure (Ollama unreachable, timed
     # out, or returned something unparseable) - distinct from confidence 0.0
     # meaning "the model looked and nothing fit confidently enough", which
@@ -133,15 +242,77 @@ class Suggestion:
 
 
 class ClassifierUnavailable(Exception):
-    """Raised by Classifier.check_ready() when the backend can't currently
-    classify anything at all (e.g. Ollama unreachable, or the model isn't
-    pulled). Meant to be checked once, up front, so a whole run doesn't have
-    to fail file-by-file (each one silently becoming a dropped, below-
-    threshold suggestion) before the user notices something is wrong.
+    """Raised by check_ready() when the backend can't currently classify
+    anything at all (e.g. Ollama unreachable, or the model isn't pulled).
+    Meant to be checked once, up front, so a whole run doesn't have to fail
+    file-by-file (each one silently becoming a dropped, below-threshold
+    suggestion) before the user notices something is wrong.
     """
 
 
+@dataclass(frozen=True)
+class Abstained:
+    """A resolver declining to answer, so the next strategy gets its turn.
+
+    Its own type rather than a zero-confidence Suggestion. That sentinel
+    meant four different things at once - no rule matched, matched but
+    misconfigured, deliberately deferring, and the model genuinely unsure -
+    and it worked only because abstention happened to occur exclusively in
+    links that had a successor. "Correct by accident of ordering" is not a
+    property worth keeping.
+
+    is_problem separates "nothing here for me to match" from "I matched
+    something and your configuration is wrong". That's what lets the
+    dispatcher report the explanation you can actually act on: a custom
+    rule pointing at a category you never created used to explain itself
+    carefully and then have that explanation thrown away on the way to the
+    LLM.
+    """
+
+    reason: str | None = None
+    is_problem: bool = False
+
+    @classmethod
+    def no_match(cls, reason: str | None = None) -> Abstained:
+        return cls(reason=reason)
+
+    @classmethod
+    def problem(cls, reason: str) -> Abstained:
+        return cls(reason=reason, is_problem=True)
+
+
+Resolution = Suggestion | Abstained
+
+
+class Resolver(ABC):
+    """One strategy for deciding a category."""
+
+    @abstractmethod
+    def resolve(self, record: FileRecord, taxonomy: dict[str, str], route: Route) -> Resolution:
+        """Answer, or return an Abstained so the next strategy is asked.
+        Never raises for an unrecognized file."""
+
+    def check_ready(self) -> None:
+        """Raise ClassifierUnavailable if this strategy can't run at all.
+        Default: always ready - only a strategy with an external dependency
+        (Ollama) needs to override this."""
+
+    def disambiguate_filenames(
+        self, record_a: FileRecord, record_b: FileRecord
+    ) -> tuple[str | None, str | None]:
+        """Called by planner.py only when two proposals in the same batch
+        collided on the same destination filename - a chance to name them so
+        their difference is clear (a draft vs a final version) instead of
+        falling back to a meaningless numeric suffix. Default: no opinion.
+        Only a resolver that can read real content overrides this."""
+        return None, None
+
+
 class Classifier(ABC):
+    """What planner.py sees: something that turns a record into exactly one
+    Suggestion. RoutingClassifier is the real implementation; this stays
+    abstract so tests can substitute a scripted one."""
+
     @abstractmethod
     def classify(self, record: FileRecord, taxonomy: dict[str, str]) -> Suggestion:
         """Never raises for an unrecognized file - return a confidence-0.0
@@ -149,43 +320,104 @@ class Classifier(ABC):
 
     def check_ready(self) -> None:
         """Raise ClassifierUnavailable if this backend can't currently
-        classify anything. Default: always ready - only a backend with an
-        external dependency (Ollama) needs to override this."""
+        classify anything. Default: always ready."""
 
     def disambiguate_filenames(
         self, record_a: FileRecord, record_b: FileRecord
     ) -> tuple[str | None, str | None]:
-        """Called by planner.py only when two proposals in the same batch
-        collided on the same destination filename - a chance to name them so
-        their difference is clear (a draft vs a final version, one stage vs
-        a full report) instead of falling back to a meaningless numeric
-        suffix. Default: no opinion. Only a backend that can read real
-        content again (OllamaClassifier, and only when suggest_filenames_text
-        is on) overrides this; every other classifier leaves planner.py's
-        existing "(1)" suffix fallback untouched."""
         return None, None
 
 
-class RuleBasedClassifier(Classifier):
-    """Stage 1: pure extension -> taxonomy-key matching. No AI, no network."""
+class RoutingClassifier(Classifier):
+    """Executes a Route: asks each strategy in turn, first answer wins.
+
+    All the control flow that used to be spread across a nest of
+    HybridClassifier and DeferringClassifier instances is this one loop,
+    driven by data that route_for() produced and anyone can print.
+    """
+
+    def __init__(self, config: Config, resolvers: dict[Strategy, Resolver]):
+        self.config = config
+        self.resolvers = resolvers
+
+    def check_ready(self) -> None:
+        for resolver in self._unique_resolvers():
+            resolver.check_ready()
+
+    def _unique_resolvers(self) -> list[Resolver]:
+        # One resolver is deliberately registered under more than one
+        # strategy - the Ollama one answers for both TEXT_LLM and
+        # VISION_LLM, since which of the two applies is the route's call,
+        # not a reason to build two of it. Everything that walks the table
+        # rather than following a route has to account for that, or it
+        # pings the same Ollama server twice per readiness check and can
+        # spend two LLM calls where one was asked for.
+        unique: list[Resolver] = []
+        for resolver in self.resolvers.values():
+            if not any(resolver is seen for seen in unique):
+                unique.append(resolver)
+        return unique
 
     def classify(self, record: FileRecord, taxonomy: dict[str, str]) -> Suggestion:
+        return self.classify_routed(record, taxonomy, route_for(record, self.config))
+
+    def classify_routed(self, record: FileRecord, taxonomy: dict[str, str], route: Route) -> Suggestion:
+        """Split out so a caller that already computed the route - the
+        cache, which needs it for its key - hands back that very route
+        rather than recomputing one that might differ."""
+        explanation: str | None = None
+        explained_a_problem = False
+
+        for strategy in route.strategies:
+            resolver = self.resolvers.get(strategy)
+            if resolver is None:
+                continue
+
+            outcome = resolver.resolve(record, taxonomy, route)
+            if isinstance(outcome, Suggestion):
+                return replace(outcome, route=strategy)
+
+            if not outcome.reason:
+                continue
+            # A "your config is wrong" explanation always outranks a bare
+            # "nothing matched", and the earliest one wins: strategies run
+            # most-specific first, so a misconfigured rule you wrote
+            # yourself is what you want to hear about.
+            #
+            # Among plain misses it's the other way round - the *last* one
+            # speaks. "no custom rule matched" is nearly content-free next
+            # to "no rule for extension '.docx'", and the later strategy is
+            # the one that got closest to having an answer.
+            if outcome.is_problem:
+                if not explained_a_problem:
+                    explanation, explained_a_problem = outcome.reason, True
+            elif not explained_a_problem:
+                explanation = outcome.reason
+
+        return _unsorted(explanation or "nothing in your taxonomy matched this file")
+
+    def disambiguate_filenames(
+        self, record_a: FileRecord, record_b: FileRecord
+    ) -> tuple[str | None, str | None]:
+        for resolver in self._unique_resolvers():
+            name_a, name_b = resolver.disambiguate_filenames(record_a, record_b)
+            if name_a or name_b:
+                return name_a, name_b
+        return None, None
+
+
+class ExtensionResolver(Resolver):
+    """Pure extension -> taxonomy-key matching. No AI, no network."""
+
+    def resolve(self, record: FileRecord, taxonomy: dict[str, str], route: Route) -> Resolution:
         category = self._match_category(record)
 
         if category is None:
-            return Suggestion(
-                category="Unsorted",
-                destination_subpath="",
-                confidence=0.0,
-                reason=f"no rule for extension {record.extension!r}",
-            )
+            return Abstained.no_match(f"no rule for extension {record.extension!r}")
 
         if category not in taxonomy:
-            return Suggestion(
-                category="Unsorted",
-                destination_subpath="",
-                confidence=0.0,
-                reason=f"rule suggested {category!r}, but it isn't in your configured taxonomy",
+            return Abstained.problem(
+                f"rule suggested {category!r}, but it isn't in your configured taxonomy"
             )
 
         return Suggestion(
@@ -209,35 +441,35 @@ class RuleBasedClassifier(Classifier):
         return any(marker in lowered for marker in _SCREENSHOT_MARKERS)
 
 
-class CustomRuleClassifier(Classifier):
-    """Stage 0, ahead of even RuleBasedClassifier: user-defined filename-glob
-    rules (config's custom_rules), so a pattern you already know cold (e.g.
-    "*.ics" -> Calendar) never has to wait for or pay for an LLM call.
+class CustomRuleResolver(Resolver):
+    """User-defined filename-glob rules (config's custom_rules), so a
+    pattern you already know cold (e.g. "*.ics" -> Calendar) never has to
+    wait for or pay for an LLM call.
 
     Uses the exact same fnmatch glob syntax as config's ignore_patterns, so
     there's only one pattern language in this whole tool to learn. Matches
     on the filename only, never content - the entire point is a free,
-    extraction-free decision, the same reason RuleBasedClassifier's
-    extension rules never look past the extension either.
+    extraction-free decision, the same reason the extension rules never
+    look past the extension either.
 
     Rules are checked in the order they're configured; the first match
-    wins. A pattern matching a category that isn't (or isn't yet) in your
-    taxonomy is reported the same way RuleBasedClassifier reports an
-    unrecognized extension - Unsorted with a clear reason - rather than
-    being rejected at config-load time, so you can define a rule before
-    adding its category to the taxonomy without an error.
+    wins. A pattern naming a category that isn't (or isn't yet) in your
+    taxonomy abstains with an explanation rather than being rejected at
+    config-load time, so you can define a rule before adding its category
+    without an error - and unlike before, that explanation now actually
+    reaches you when nothing else answers either.
     """
 
     def __init__(self, rules: list[tuple[str, str]]):
         self.rules = rules
 
-    def classify(self, record: FileRecord, taxonomy: dict[str, str]) -> Suggestion:
+    def resolve(self, record: FileRecord, taxonomy: dict[str, str], route: Route) -> Resolution:
         name = record.path.name
         for pattern, category in self.rules:
             if not fnmatch.fnmatch(name, pattern):
                 continue
             if category not in taxonomy:
-                return _unsorted(
+                return Abstained.problem(
                     f"custom rule {pattern!r} suggested {category!r}, but it isn't in your configured taxonomy"
                 )
             return Suggestion(
@@ -246,10 +478,10 @@ class CustomRuleClassifier(Classifier):
                 confidence=1.0,
                 reason=f"filename matches your custom rule {pattern!r}",
             )
-        return _unsorted("no custom rule matched")
+        return Abstained.no_match("no custom rule matched")
 
 
-class OllamaClassifier(Classifier):
+class OllamaResolver(Resolver):
     """Stage 2: local LLM reasons over filename + snippet + taxonomy.
 
     Trusts the model for exactly two things: which taxonomy category fits,
@@ -307,15 +539,17 @@ class OllamaClassifier(Classifier):
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
         vision_model: str | None = None,
         suggest_filenames_text: bool = False,
-        suggest_filenames_vision: bool = False,
-        flag_handwriting: bool = False,
     ):
         self.model = model
         self.timeout_seconds = timeout_seconds
         self.vision_model = vision_model
+        # Kept only to gate disambiguate_filenames, which planner.py calls
+        # per *pair* of colliding proposals rather than per record - so
+        # there's no Route in hand to read it from. Everything else that
+        # used to be a field here (which model to ask, whether to request a
+        # rename, whether to ask about handwriting) now lives on the Route,
+        # settled once, where the cache can key on the same values.
         self.suggest_filenames_text = suggest_filenames_text
-        self.suggest_filenames_vision = suggest_filenames_vision
-        self.flag_handwriting = flag_handwriting
 
     def check_ready(self) -> None:
         try:
@@ -325,20 +559,13 @@ class OllamaClassifier(Classifier):
         except OllamaError as e:
             raise ClassifierUnavailable(str(e)) from e
 
-    def classify(self, record: FileRecord, taxonomy: dict[str, str]) -> Suggestion:
-        if not record.content_snippet and record.page_image and self.vision_model:
-            return self._classify_image(record, taxonomy, record.page_image)
+    def resolve(self, record: FileRecord, taxonomy: dict[str, str], route: Route) -> Resolution:
+        if Strategy.VISION_LLM in route.strategies:
+            return self._resolve_image(record, taxonomy, route)
+        return self._resolve_text(record, taxonomy, route)
 
-        if self.vision_model and record.extension.lower() in _IMAGE_EXTENSIONS:
-            image_bytes = _read_image_bytes(record.path)
-            if image_bytes is not None:
-                return self._classify_image(record, taxonomy, image_bytes)
-
-        return self._classify_text(record, taxonomy)
-
-    def _classify_text(self, record: FileRecord, taxonomy: dict[str, str]) -> Suggestion:
-        want_rename = wants_filename_suggestion(record, self.suggest_filenames_text)
-        prompt = prompts.render(taxonomy, record, suggest_filename=want_rename)
+    def _resolve_text(self, record: FileRecord, taxonomy: dict[str, str], route: Route) -> Resolution:
+        prompt = prompts.render(taxonomy, record, suggest_filename=route.wants_rename)
 
         parsed, error = _with_retry(
             lambda: ollama_client.classify_json(self.model, prompt, timeout_seconds=self.timeout_seconds)
@@ -346,12 +573,22 @@ class OllamaClassifier(Classifier):
         if error is not None:
             return _unsorted_failure(f"ollama classification failed: {error}")
 
-        return self._suggestion_from(parsed, record, taxonomy, want_rename)
+        return self._suggestion_from(parsed, record, taxonomy, route.wants_rename)
 
-    def _classify_image(self, record: FileRecord, taxonomy: dict[str, str], image_bytes: bytes) -> Suggestion:
-        want_rename = wants_filename_suggestion(record, self.suggest_filenames_vision)
+    def _resolve_image(self, record: FileRecord, taxonomy: dict[str, str], route: Route) -> Resolution:
+        image_bytes = record.page_image or _read_image_bytes(record.path)
+        if image_bytes is None:
+            # Deliberately a failure rather than a silent fall back to a
+            # filename-only text guess. scanner.build_record already read
+            # this file's first bytes to fingerprint it, so unreadable
+            # *now* means it genuinely vanished since the scan - worth
+            # reporting and retrying next run, not worth papering over with
+            # a weaker answer cached under a key that claims the pixels
+            # were read.
+            return _unsorted_failure(f"could not read {record.path.name} to look at it")
+
         prompt = prompts.render_image(
-            taxonomy, record, suggest_filename=want_rename, ask_handwriting=self.flag_handwriting
+            taxonomy, record, suggest_filename=route.wants_rename, ask_handwriting=route.flag_handwriting
         )
 
         parsed, error = _with_retry(
@@ -362,10 +599,14 @@ class OllamaClassifier(Classifier):
         if error is not None:
             return _unsorted_failure(f"ollama vision classification failed: {error}")
 
-        suggestion = self._suggestion_from(parsed, record, taxonomy, want_rename)
-        suggestion = _discount_vision_confidence(suggestion)
+        outcome = self._suggestion_from(parsed, record, taxonomy, route.wants_rename)
+        if isinstance(outcome, Abstained):
+            return outcome
+        suggestion = _discount_vision_confidence(outcome)
 
-        contains_handwriting = self.flag_handwriting and isinstance(parsed, dict) and parsed.get("contains_handwriting") is True
+        contains_handwriting = (
+            route.flag_handwriting and isinstance(parsed, dict) and parsed.get("contains_handwriting") is True
+        )
         if contains_handwriting:
             # _flag_for_handwriting_review sets its own confidence=1.0
             # regardless of what's passed in - the discount above only
@@ -376,19 +617,23 @@ class OllamaClassifier(Classifier):
 
         return suggestion
 
-    def _suggestion_from(self, parsed, record: FileRecord, taxonomy: dict[str, str], want_rename: bool) -> Suggestion:
+    def _suggestion_from(
+        self, parsed, record: FileRecord, taxonomy: dict[str, str], want_rename: bool
+    ) -> Resolution:
         if not isinstance(parsed, dict):
-            return _unsorted(f"ollama returned valid JSON that wasn't an object: {parsed!r}")
+            return Abstained.problem(f"ollama returned valid JSON that wasn't an object: {parsed!r}")
 
         category = parsed.get("category")
         confidence = parsed.get("confidence")
         reason = parsed.get("reason")
 
         if not isinstance(category, str) or category not in taxonomy:
-            return _unsorted(f"ollama proposed category {category!r}, which isn't in your configured taxonomy")
+            return Abstained.problem(
+                f"ollama proposed category {category!r}, which isn't in your configured taxonomy"
+            )
 
         if not isinstance(confidence, Real) or not 0.0 <= confidence <= 1.0:
-            return _unsorted(f"ollama returned a malformed confidence value: {confidence!r}")
+            return Abstained.problem(f"ollama returned a malformed confidence value: {confidence!r}")
 
         if not isinstance(reason, str) or not reason:
             reason = f"ollama classified this as {category!r}"
@@ -442,93 +687,6 @@ class OllamaClassifier(Classifier):
         name_a = _sanitize_filename(parsed.get("filename_a"), record_a.path.stem)
         name_b = _sanitize_filename(parsed.get("filename_b"), record_b.path.stem)
         return name_a, name_b
-
-
-class HybridClassifier(Classifier):
-    """Tries a fast, free classifier first; only falls through to a slower,
-    costlier fallback when the fast one has nothing to say (confidence 0.0).
-
-    Meant for RuleBasedClassifier in front of OllamaClassifier: extension
-    rules answer a real fraction of files (zips, installers, unambiguous
-    images) instantly and for free, so there's no reason to pay for an LLM
-    call - or even a cache lookup - on those. The LLM is only ever consulted
-    for the files rules can't confidently place.
-
-    Note: when a vision_model is configured, wrap the fast classifier in
-    DeferringClassifier first (see below) - otherwise RuleBasedClassifier's
-    confident, extension-only "any .jpg/.png -> Images/Photos" rule always
-    wins here, and the vision model (and anything gated on it, like
-    suggest_filenames_vision or flag_handwriting) never runs at all for an
-    ordinary image file.
-    """
-
-    def __init__(self, fast: Classifier, fallback: Classifier):
-        self.fast = fast
-        self.fallback = fallback
-
-    def check_ready(self) -> None:
-        self.fast.check_ready()
-        self.fallback.check_ready()
-
-    def classify(self, record: FileRecord, taxonomy: dict[str, str]) -> Suggestion:
-        suggestion = self.fast.classify(record, taxonomy)
-        if suggestion.confidence > 0.0:
-            return suggestion
-        return self.fallback.classify(record, taxonomy)
-
-    def disambiguate_filenames(
-        self, record_a: FileRecord, record_b: FileRecord
-    ) -> tuple[str | None, str | None]:
-        # Same fast-then-fallback shape as classify(): RuleBasedClassifier
-        # never has an opinion here (always (None, None)), so without this
-        # override the base Classifier.disambiguate_filenames no-op would
-        # win by inheritance and the real, LLM-backed fallback underneath
-        # CachingClassifier would never be reached at all.
-        name_a, name_b = self.fast.disambiguate_filenames(record_a, record_b)
-        if name_a or name_b:
-            return name_a, name_b
-        return self.fallback.disambiguate_filenames(record_a, record_b)
-
-
-class DeferringClassifier(Classifier):
-    """Wraps a fast classifier (RuleBasedClassifier) so any record for which
-    `wants_fallback(record)` is true skips straight to whatever fallback
-    sits above this in a HybridClassifier composition, instead of letting
-    the fast classifier's confident-but-context-blind rule win first.
-
-    Used wherever a real content signal exists that the fast rule-based
-    classifier has no way to take into account - see
-    wants_vision_classification (an ordinary image file, or a scanned PDF
-    rendered to an image - without this, suggest_filenames_vision and
-    flag_handwriting are dead code for exactly the files they exist to help
-    with) and wants_content_aware_classification (an archive whose listing
-    was successfully peeked - without this, a zip full of photos always
-    lands in Code/Archives regardless of what's actually inside).
-
-    Reports a fake confidence-0.0 Suggestion when deferring, not because the
-    fast classifier is actually unsure - confidence 0.0 is simply the
-    signal HybridClassifier already uses to mean "ask the fallback
-    instead", so reusing it here is what lets this redirect control flow
-    without HybridClassifier needing to know anything about vision or
-    archives itself.
-    """
-
-    def __init__(self, inner: Classifier, wants_fallback: Callable[[FileRecord], bool]):
-        self.inner = inner
-        self.wants_fallback = wants_fallback
-
-    def check_ready(self) -> None:
-        self.inner.check_ready()
-
-    def classify(self, record: FileRecord, taxonomy: dict[str, str]) -> Suggestion:
-        if self.wants_fallback(record):
-            return _unsorted("deferring to a more content-aware classifier")
-        return self.inner.classify(record, taxonomy)
-
-    def disambiguate_filenames(
-        self, record_a: FileRecord, record_b: FileRecord
-    ) -> tuple[str | None, str | None]:
-        return self.inner.disambiguate_filenames(record_a, record_b)
 
 
 # One retry, not several: most of the Ollama flakiness actually observed

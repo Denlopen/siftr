@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from siftr.core.classifier import Classifier, Suggestion
-from siftr.core.planner import UnsafeDestination, build_plan
+from siftr.core.planner import build_plan
 from siftr.models import FileRecord
 
 TAXONOMY = {"Images/Photos": "photos, camera images"}
@@ -184,8 +184,93 @@ def test_destination_escaping_watch_dir_is_refused(tmp_path: Path):
     )
     classifier = FakeClassifier({"evil.jpg": suggestion})
 
-    with pytest.raises(UnsafeDestination):
-        build_plan([record], tmp_path, classifier, TAXONOMY, confidence_threshold=0.6)
+    plan = build_plan([record], tmp_path, classifier, TAXONOMY, confidence_threshold=0.6)
+
+    # never proposed...
+    assert plan.proposals == []
+    # ...and reported, rather than vanishing silently
+    [(name, reason)] = plan.failures
+    assert name == "evil.jpg"
+    assert "resolves outside" in reason
+
+
+def test_one_escaping_destination_does_not_cost_the_rest_of_the_plan(tmp_path: Path):
+    # Refusing the escaping file is the whole point of this module; refusing
+    # every other file in the same batch alongside it was collateral damage.
+    evil = _record(tmp_path, "evil.jpg")
+    fine = _record(tmp_path, "holiday.jpg")
+    classifier = FakeClassifier(
+        {
+            "evil.jpg": Suggestion(
+                category="Images/Photos",
+                destination_subpath="../../etc/passwd",
+                confidence=1.0,
+                reason="a hallucinating LLM classifier",
+            ),
+            "holiday.jpg": Suggestion(
+                category="Images/Photos",
+                destination_subpath="Images/Photos/holiday.jpg",
+                confidence=1.0,
+                reason="an ordinary photo",
+            ),
+        }
+    )
+
+    plan = build_plan([evil, fine], tmp_path, classifier, TAXONOMY, confidence_threshold=0.6)
+
+    assert [p.source.name for p in plan.proposals] == ["holiday.jpg"]
+    assert [name for name, _ in plan.failures] == ["evil.jpg"]
+
+
+def test_a_classifier_that_raises_costs_only_that_file(tmp_path: Path):
+    # classify() is documented never to raise, but a cache write hitting a
+    # full disk (or a bug in any of the wrapper classifiers) lands here.
+    # It used to escape as_completed() and destroy the entire batch.
+    class _Exploding(FakeClassifier):
+        def classify(self, record, taxonomy):
+            if record.path.name == "bad.jpg":
+                raise OSError("no space left on device")
+            return super().classify(record, taxonomy)
+
+    good = Suggestion(
+        category="Images/Photos",
+        destination_subpath="Images/Photos/good.jpg",
+        confidence=1.0,
+        reason="fine",
+    )
+    classifier = _Exploding({"good.jpg": good})
+
+    plan = build_plan(
+        [_record(tmp_path, "bad.jpg"), _record(tmp_path, "good.jpg")],
+        tmp_path,
+        classifier,
+        TAXONOMY,
+        confidence_threshold=0.6,
+    )
+
+    assert [p.source.name for p in plan.proposals] == ["good.jpg"]
+    [(name, reason)] = plan.failures
+    assert name == "bad.jpg"
+    assert "no space left on device" in reason
+
+
+@pytest.mark.parametrize("max_workers", [1, 4])
+def test_a_raising_classifier_is_isolated_on_both_the_serial_and_threaded_paths(tmp_path, max_workers):
+    class _Exploding(FakeClassifier):
+        def classify(self, record, taxonomy):
+            raise RuntimeError("boom")
+
+    plan = build_plan(
+        [_record(tmp_path, "a.jpg"), _record(tmp_path, "b.jpg")],
+        tmp_path,
+        _Exploding({}),
+        TAXONOMY,
+        confidence_threshold=0.6,
+        max_workers=max_workers,
+    )
+
+    assert plan.proposals == []
+    assert sorted(name for name, _ in plan.failures) == ["a.jpg", "b.jpg"]
 
 
 # --- duplicate detection (best-effort, informational only) -----------------
@@ -633,3 +718,77 @@ def test_on_progress_is_never_called_for_an_empty_batch(tmp_path: Path):
     build_plan([], tmp_path, FakeClassifier({}), TAXONOMY, confidence_threshold=0.6, on_progress=lambda done, total: calls.append((done, total)))
 
     assert calls == []
+
+
+def test_a_slot_being_vacated_this_batch_is_offered_to_the_incoming_file(tmp_path: Path):
+    # a.jpg is moving out of Images/, and b.jpg is proposed to land exactly
+    # where it currently sits. The slot is about to be free, so pushing the
+    # arrival to "vacation (1).jpg" over it is a worse name for no reason.
+    leaving = tmp_path / "Images" / "vacation.jpg"
+    leaving.parent.mkdir(parents=True)
+    leaving.write_text("moving out")
+    arriving = tmp_path / "vacation.jpg"
+    arriving.write_text("moving in")
+
+    classifier = FakeClassifier(
+        {
+            "vacation.jpg": Suggestion(
+                category="Images/Photos",
+                destination_subpath="Images/Photos/vacation.jpg",
+                confidence=1.0,
+                reason="both classify the same way",
+            ),
+        }
+    )
+    records = [
+        FileRecord(path=leaving, size_bytes=1, modified_at=datetime.now(), extension=".jpg"),
+        FileRecord(path=arriving, size_bytes=1, modified_at=datetime.now(), extension=".jpg"),
+    ]
+
+    plan = build_plan(records, tmp_path, classifier, TAXONOMY, confidence_threshold=0.6)
+
+    by_source = {p.source: p.destination for p in plan.proposals}
+    assert by_source[leaving] == tmp_path / "Images/Photos/vacation.jpg"
+    # the arrival still gets suffixed - the slot is taken by the mover above,
+    # which is what taken_destinations is for
+    assert by_source[arriving] == tmp_path / "Images/Photos/vacation (1).jpg"
+
+
+def test_a_file_that_is_staying_put_never_has_its_slot_offered_away(tmp_path: Path):
+    # The dangerous direction of the same change. The occupant classifies
+    # below the threshold, so it isn't proposed and isn't going anywhere -
+    # treating its location as about-to-be-free would propose moving the
+    # arrival on top of a file nobody agreed to move.
+    staying = tmp_path / "Images" / "Photos" / "keeper.jpg"
+    staying.parent.mkdir(parents=True)
+    staying.write_text("not going anywhere")
+    arriving = tmp_path / "new.jpg"
+    arriving.write_text("moving in")
+
+    classifier = FakeClassifier(
+        {
+            # somewhere else (so it isn't "already organized"), but too
+            # unsure to actually be proposed
+            "keeper.jpg": Suggestion(
+                category="Images/Photos",
+                destination_subpath="Images/Screenshots/keeper.jpg",
+                confidence=0.3,
+                reason="unsure, stays put",
+            ),
+            "new.jpg": Suggestion(
+                category="Images/Photos",
+                destination_subpath="Images/Photos/keeper.jpg",
+                confidence=1.0,
+                reason="confident about the new arrival",
+            ),
+        }
+    )
+    records = [
+        FileRecord(path=staying, size_bytes=1, modified_at=datetime.now(), extension=".jpg"),
+        FileRecord(path=arriving, size_bytes=1, modified_at=datetime.now(), extension=".jpg"),
+    ]
+
+    plan = build_plan(records, tmp_path, classifier, TAXONOMY, confidence_threshold=0.6)
+
+    assert [p.source for p in plan.proposals] == [arriving]  # the occupant stays
+    assert plan.proposals[0].destination == tmp_path / "Images/Photos/keeper (1).jpg"

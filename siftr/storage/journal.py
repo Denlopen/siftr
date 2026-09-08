@@ -2,25 +2,29 @@
 
 from __future__ import annotations
 
-import json
-import os
 from dataclasses import asdict, replace
 from datetime import datetime
 from pathlib import Path
 
 from siftr.models import ActionLogEntry, BatchSummary
+from siftr.storage.jsonl import JsonlStore
 
 
 class Journal:
+    """The source of truth for undo. Durability comes from JsonlStore (see
+    storage/jsonl.py) - appended with an fsync, read skipping any line a
+    crash left damaged, rewritten atomically. Everything below is the
+    journal's own semantics: batches, and the reverted flag."""
+
     def __init__(self, path: Path):
-        self.path = path
+        self._store = JsonlStore(path)
+
+    @property
+    def path(self) -> Path:
+        return self._store.path
 
     def append(self, entry: ActionLogEntry) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(_to_json(entry)) + "\n")
-            f.flush()
-            os.fsync(f.fileno())  # survive a crash, not just an exception
+        self._store.append(_to_json(entry))
 
     def entries_for_batch(self, batch_id: str) -> list[ActionLogEntry]:
         return [entry for entry in self._read_all() if entry.batch_id == batch_id]
@@ -54,33 +58,45 @@ class Journal:
     def mark_entry_reverted(self, entry: ActionLogEntry) -> None:
         """The one deliberate exception to append-only: undo.py needs to
         record that a specific entry has been reverted so a second undo
-        run on the same batch doesn't try to move the file back again.
-        Safe to rewrite the whole file for this - it only happens on an
-        explicit undo, which is rare compared to appends, and there's no
-        concurrent writer to race against in a single-user CLI tool."""
+        run on the same batch doesn't try to move the file back again."""
+        self.mark_entries_reverted([entry])
+
+    def mark_entries_reverted(self, entries: list[ActionLogEntry]) -> None:
+        """Mark a whole batch in one rewrite.
+
+        Undoing used to call mark_entry_reverted per file, and each call
+        read and rewrote the entire journal - so reverting an N-file batch
+        did N full passes over a file that only grows, for no reason beyond
+        the loop being written one entry at a time.
+
+        Batching moves the marks after every revert rather than between
+        them, which is safe because undo._revert_one is already idempotent:
+        a crash before this rewrite leaves the files back at their sources
+        with the entries still unmarked, and re-running undo sees the
+        destination gone, the source present, and returns without touching
+        anything.
+        """
+        if not entries:
+            return
+
+        remaining = list(entries)
         updated = []
-        already_flipped = False
         for stored in self._read_all():
-            if not already_flipped and not stored.reverted and _same_move(stored, entry):
-                updated.append(replace(stored, reverted=True))
-                already_flipped = True
-            else:
+            match = None
+            if not stored.reverted:
+                match = next((e for e in remaining if _same_move(stored, e)), None)
+            if match is None:
                 updated.append(stored)
+            else:
+                remaining.remove(match)
+                updated.append(replace(stored, reverted=True))
         self._rewrite(updated)
 
     def _read_all(self) -> list[ActionLogEntry]:
-        if not self.path.exists():
-            return []
-        with self.path.open("r", encoding="utf-8") as f:
-            return [_from_json(json.loads(line)) for line in f if line.strip()]
+        return self._store.decode_all(_from_json)
 
     def _rewrite(self, entries: list[ActionLogEntry]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("w", encoding="utf-8") as f:
-            for entry in entries:
-                f.write(json.dumps(_to_json(entry)) + "\n")
-            f.flush()
-            os.fsync(f.fileno())
+        self._store.rewrite(_to_json(entry) for entry in entries)
 
 
 def _same_move(a: ActionLogEntry, b: ActionLogEntry) -> bool:

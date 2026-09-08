@@ -437,9 +437,26 @@ function renderCorrections(corrections) {
 }
 
 approveAllBtn.onclick = async () => {
-  const remaining = proposals.filter((p) => p.approved === null).map((p) => p.id);
-  if (!remaining.length) return;
-  if (!confirm(`Approve all ${remaining.length} remaining proposal(s)?`)) return;
+  const undecided = proposals.filter((p) => p.approved === null);
+  // "Approve all" means the routine ones are fine - it shouldn't sweep in
+  // the two kinds this tool otherwise makes you look at: a guess below your
+  // confidence threshold, and a file the vision model flagged as
+  // handwriting (routed for review precisely because its category guess
+  // isn't trusted). Those stay undecided for you to go through yourself.
+  const needsYourEyes = undecided.filter((p) => p.low_confidence || p.needs_review);
+  const remaining = undecided.filter((p) => !p.low_confidence && !p.needs_review).map((p) => p.id);
+  if (!remaining.length) {
+    setStatus(
+      needsYourEyes.length
+        ? `nothing to bulk-approve - ${needsYourEyes.length} proposal(s) need your eyes (low confidence or flagged for review).`
+        : "nothing left to approve."
+    );
+    return;
+  }
+  const caveat = needsYourEyes.length
+    ? `\n\n${needsYourEyes.length} more need your eyes (low confidence or flagged for review) and will be left undecided.`
+    : "";
+  if (!confirm(`Approve ${remaining.length} remaining proposal(s)?${caveat}`)) return;
   setStatus(`approving ${remaining.length} proposal(s)...`);
   for (const id of remaining) {
     try {

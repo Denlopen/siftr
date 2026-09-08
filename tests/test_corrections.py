@@ -86,3 +86,16 @@ def test_summarize_snippet_is_none_when_the_correction_had_no_content(tmp_path: 
     [(_, _, snippet)] = log.summarize()
 
     assert snippet is None
+
+
+def test_a_truncated_line_does_not_make_the_log_unreadable(tmp_path: Path):
+    # `siftr corrections` and /api/corrections both read this whole file,
+    # and a crash partway through an append used to leave a damaged final
+    # line that took both of them down permanently.
+    log = CorrectionLog(tmp_path / "corrections.jsonl")
+    log.append(_correction("Documents/Invoices", "Documents/Contracts"))
+    with log.path.open("a", encoding="utf-8") as f:
+        f.write('{"original_categ')
+
+    assert len(log.all()) == 1
+    assert log.summarize() == [(("Documents/Invoices", "Documents/Contracts"), 1, "some content")]
