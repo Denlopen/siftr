@@ -23,7 +23,7 @@ class ConfigError(Exception):
 
 
 _DEFAULT_TIMEOUT_SECONDS = 30
-_DEFAULT_MAX_CONCURRENCY = 4
+_DEFAULT_MAX_CONCURRENCY = 2
 
 
 @dataclass

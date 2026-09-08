@@ -23,11 +23,15 @@ from siftr.core.classifier import Classifier, Suggestion
 from siftr.models import FileRecord, Plan, Proposal
 
 # classify() calls are I/O-bound (waiting on Ollama's HTTP response), so
-# threads genuinely overlap them despite the GIL - no need for asyncio. A
-# single local Ollama server/GPU has a real ceiling on how much concurrent
-# inference actually helps, so this is a modest default, not an attempt to
-# max out throughput.
-_DEFAULT_MAX_WORKERS = 4
+# threads genuinely overlap them despite the GIL - no need for asyncio.
+#
+# Low on purpose. Ollama serves one local model, so concurrent requests
+# queue rather than parallelise, and the wait counts against each file's
+# own timeout: measured directly with four 8B classifications in flight,
+# one of them hit the 180s timeout and failed for no reason but
+# contention. Raising this makes runs fail sooner, not finish faster,
+# unless you're genuinely serving several models at once.
+_DEFAULT_MAX_WORKERS = 2
 
 # Below this, a content_snippet is too short/generic (e.g. a single line)
 # for a similarity ratio to mean anything - short snippets can coincidentally
