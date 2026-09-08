@@ -38,6 +38,22 @@ def classify_image(
     return _chat_json(model, [{"role": "user", "content": prompt, "images": [image_bytes]}], timeout_seconds)
 
 
+# A model that ignores format="json" doesn't return a stray token or two -
+# it returns its entire reasoning monologue. Observed with granite4.2:8b:
+# several hundred words of deliberation ending in a \boxed{} answer, all of
+# which siftr then printed verbatim in its failure report. Enough of it to
+# recognise what the model did, not so much that one bad file buries every
+# other line of output.
+_NON_JSON_PREVIEW_CHARS = 200
+
+
+def _preview(content: str | None) -> str:
+    flattened = " ".join((content or "").split())
+    if len(flattened) <= _NON_JSON_PREVIEW_CHARS:
+        return repr(flattened)
+    return f"{flattened[:_NON_JSON_PREVIEW_CHARS]!r}... ({len(flattened)} chars total)"
+
+
 def _chat_json(model: str, messages: list[dict], timeout_seconds: float) -> dict:
     client = ollama.Client(timeout=timeout_seconds)
     try:
@@ -49,7 +65,7 @@ def _chat_json(model: str, messages: list[dict], timeout_seconds: float) -> dict
     try:
         return json.loads(content or "")
     except json.JSONDecodeError as e:
-        raise OllamaError(f"ollama returned non-JSON content: {content!r}") from e
+        raise OllamaError(f"ollama returned non-JSON content: {_preview(content)}") from e
 
 
 def ensure_model_available(model: str, timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS) -> None:

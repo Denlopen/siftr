@@ -152,3 +152,30 @@ def test_ensure_model_available_passes_timeout_seconds_to_the_client(monkeypatch
     ensure_model_available("llama3.2", timeout_seconds=12)
 
     assert seen_timeouts == [12]
+
+
+def test_a_rambling_non_json_response_is_truncated_in_the_error(monkeypatch):
+    # A model that ignores format="json" returns its whole reasoning
+    # monologue, and siftr printed all of it in the failure report - one
+    # bad file buried every other line of output. Observed directly with
+    # granite4.2:8b: several hundred words ending in a \\boxed{} answer.
+    monologue = "The file appears to be an archive. " * 60
+    monkeypatch.setattr(ollama.Client, "chat", lambda self, **kwargs: _FakeResponse(monologue))
+
+    with pytest.raises(OllamaError) as excinfo:
+        classify_json("llama3.2", "some prompt")
+
+    message = str(excinfo.value)
+    assert len(message) < 400
+    assert "The file appears to be an archive." in message  # enough to recognise it
+    assert "chars total" in message  # and says how much was elided
+
+
+def test_a_short_non_json_response_is_shown_in_full(monkeypatch):
+    monkeypatch.setattr(ollama.Client, "chat", lambda self, **kwargs: _FakeResponse("not json"))
+
+    with pytest.raises(OllamaError) as excinfo:
+        classify_json("llama3.2", "some prompt")
+
+    assert "not json" in str(excinfo.value)
+    assert "chars total" not in str(excinfo.value)
