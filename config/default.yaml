@@ -51,7 +51,7 @@ classifier:
     #   content-derived filename for eligible files whose classification came
     #   from real extracted text - PDF text, code, etc. (e.g. a hash-named
     #   download becomes "Acme Invoice 4471.pdf"). Never applied to source
-    #   code/notebooks (.py, .java, .ipynb, etc.) - a rename there risks
+    #   code/notebooks (.py, .java, .ipynb, etc.) or to archives - a rename there risks
     #   silently breaking something that references the file by name, which
     #   a plain move never does. Always shown as an explicit "RENAMING to:"
     #   line during review - it needs your approval just like any move.

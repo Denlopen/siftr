@@ -241,3 +241,24 @@ def test_route_for_does_no_io(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "read_bytes", _explode)
 
     route_for(_record("photo.jpg"), _config(classifier_backend="ollama", classifier_vision_model="llava:7b"))
+
+
+def test_an_archive_is_never_offered_a_rename():
+    # Not because the name is load-bearing, but because a file listing is
+    # the only thing available to rename from, and it makes a worse name:
+    # "project-src.zip" became "Archive README.zip" against a real model.
+    route = route_for(
+        _record("project-src.zip", content_snippet=_PEEKED_ZIP),
+        _config(classifier_backend="ollama", classifier_suggest_filenames_text=True),
+    )
+
+    assert route.wants_rename is False
+
+
+def test_an_ordinary_document_is_still_offered_a_rename():
+    route = route_for(
+        _record("a83f9c2e10.pdf", content_snippet="ACME CORPORATION INVOICE 4471"),
+        _config(classifier_backend="ollama", classifier_suggest_filenames_text=True),
+    )
+
+    assert route.wants_rename is True

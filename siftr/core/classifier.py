@@ -75,6 +75,14 @@ _RENAME_EXCLUDED_EXTENSIONS = {
     ".py", ".js", ".jsx", ".ts", ".tsx", ".go", ".rs", ".java", ".kt",
     ".c", ".h", ".cpp", ".hpp", ".cs", ".rb", ".php", ".swift", ".sh",
     ".ipynb",
+    # Archives, for a different reason than the code above: not that the
+    # name is load-bearing, but that there is nothing to base a new one on.
+    # All an archive offers is a listing of the names inside it, and a
+    # rename derived from that is worse than the name it replaces -
+    # observed directly, "project-src.zip" became "Archive README.zip",
+    # trading the one meaningful word in the name for the title of a file
+    # that happened to be inside.
+    ".zip", ".tar", ".gz", ".tgz", ".rar", ".7z",
 }
 
 _MAX_SUGGESTED_FILENAME_LENGTH = 100
